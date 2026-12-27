@@ -1,6 +1,6 @@
 {
   "version": 2.5,
-  "lastUpdate": "2026-11-17T08:08:27.000Z",
+  "lastUpdate": "2026-12-27T12:32:10.579Z",
   "cdks": [
     {
       "type": "group",
@@ -1005,6 +1005,79 @@
       "note": "不可磨灭的记忆（UNBREAKABLE MEMORIES），26年管弦乐团音乐会纪念CDK",
       "author": "",
       "created": "2026-07-02"
+    },
+    {
+      "type": "group",
+      "groupId": "NIKKE2027NewYear",
+      "groupName": "2027新年直播",
+      "note": "收录2027新年SP生放送「アークからの新春だより」相关 CDK。",
+      "cdks": [
+        {
+          "code": "DOROTHY2027GIFT",
+          "name": "桃乐丝2027新年礼",
+          "reward": "高级招募券×2,成长套件：24H×1",
+          "servers": [
+            "global",
+            "tw"
+          ],
+          "status": "可用",
+          "note": "2027新年SP生放送「アークからの新春だより」兑换码（Dorothy 2027 Gift）。",
+          "author": "Small-tailqwq",
+          "created": "2026-12-27"
+        },
+        {
+          "code": "MATIS2027GIFT",
+          "name": "墨提斯2027新年礼",
+          "reward": "高级招募券×2,技能手册宝箱×2",
+          "servers": [
+            "global",
+            "tw"
+          ],
+          "status": "可用",
+          "note": "2027新年SP生放送「アークからの新春だより」兑换码（Matis 2027 Gift）。",
+          "author": "Small-tailqwq",
+          "created": "2026-12-27"
+        },
+        {
+          "code": "EDEN2027GIFT",
+          "name": "伊甸园2027新年礼",
+          "reward": "高级招募券×2,模组高级增强器×50",
+          "servers": [
+            "global",
+            "tw"
+          ],
+          "status": "可用",
+          "note": "2027新年SP生放送「アークからの新春だより」兑换码（Eden 2027 Gift）。",
+          "author": "Small-tailqwq",
+          "created": "2026-12-27"
+        },
+        {
+          "code": "COUNTERS2027GIFT",
+          "name": "反击部队2027新年礼",
+          "reward": "高级招募券×2,爆裂手册宝箱×2",
+          "servers": [
+            "global",
+            "tw"
+          ],
+          "status": "可用",
+          "note": "2027新年SP生放送「アークからの新春だより」兑换码（Counters 2027 Gift）。",
+          "author": "Small-tailqwq",
+          "created": "2026-12-27"
+        },
+        {
+          "code": "GODDESS2027GIFT",
+          "name": "女神部队2027新年礼",
+          "reward": "高级招募券×2,代码手册选择宝箱×20,指挥官自由使用卷×3",
+          "servers": [
+            "global",
+            "tw"
+          ],
+          "status": "可用",
+          "note": "2027新年SP生放送「アークからの新春だより」兑换码（Goddess 2027 Gift）。",
+          "author": "Small-tailqwq",
+          "created": "2026-12-27"
+        }
+      ]
     }
   ]
 }
