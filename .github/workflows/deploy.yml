@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - masrer
+  pull_request:
 
 permissions:
   contents: read
@@ -26,6 +27,16 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: 检查提交信息
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -n "$HEAD_SHA" ]; then
+            COMMIT_MESSAGE="$(git log -1 --pretty=%B "$HEAD_SHA")"
+          fi
+          node scripts/check-commit-message.mjs "$COMMIT_MESSAGE"
+
       - name: 安装依赖
         run: |
           # npm 内置重试参数：最多 5 次请求重试，指数退避，降低临时网络抖动影响
@@ -44,8 +55,14 @@ jobs:
 
           npm ci --no-audit
 
+      - name: 运行项目检查
+        run: npm run check
+
       - name: 构建项目
         run: npm run build
+
+      - name: 检查生成文件
+        run: npm run check:generated
 
       - name: 复制首页文件用于SPA路由支持
         run: cp dist/index.html dist/404.html
@@ -58,6 +75,7 @@ jobs:
           if-no-files-found: error
 
   deploy:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     name: 部署
     needs: build
