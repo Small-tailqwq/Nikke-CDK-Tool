@@ -111,9 +111,6 @@
               <el-tooltip content="后端API代理服务" placement="top">
                 <el-tag size="small" type="info" effect="plain">Cloudflare Worker</el-tag>
               </el-tooltip>
-              <el-tooltip content="开源AI编程代理" placement="top">
-                <el-tag size="small" type="info" effect="plain">OpenCode</el-tag>
-              </el-tooltip>
               <el-tooltip
                 v-if="doroStore.shouldShowButton"
                 ref="doroTooltip"
@@ -212,9 +209,7 @@ const FloatingDoro = defineAsyncComponent(() => import('./components/FloatingDor
 const DoroSummonAnimation = defineAsyncComponent(
   () => import('./components/DoroSummonAnimation.vue')
 )
-import { runBlaTasks } from './utils/blaSigner'
 import { getBlaTodayKey, hasUserBlaRunToday } from './utils/blaRunState'
-import { notifyBlaRunCompletion } from './utils/browserNotification'
 import { showCustomMessage, ProgressMessage, showInstallPrompt } from './utils/customMessage'
 import CookieWarningAlert from './components/CookieWarningAlert.vue'
 import './assets/theme.scss'
@@ -401,20 +396,25 @@ watch(route, (to, from) => {
   }
 })
 
-  // 初始化当前页面索引和启动各种自动检测
-  onMounted(async () => {
-    currentPageIndex.value = getPageIndex(route.path)
+let installPromptTimer = null
+const tryShowInstall = () => showInstallPrompt()
 
-    // 随机选择闪烁标题
-    currentSplashText.value = getRandomSplashText()
+// 初始化当前页面索引和启动各种自动检测
+onMounted(async () => {
+  currentPageIndex.value = getPageIndex(route.path)
 
-    // PWA 安装引导：浏览器派发可安装事件后弹出（关闭后不再提示）
-    const tryShowInstall = () => showInstallPrompt()
-    window.addEventListener('pwa-installable', tryShowInstall)
-    setTimeout(tryShowInstall, 2500)
+  // 随机选择闪烁标题
+  currentSplashText.value = getRandomSplashText()
 
-    // 🔧 初始化每日检测状态
-    userStore.initDailyCheckStatus()
+  // PWA 安装引导：浏览器派发可安装事件后弹出（关闭后不再提示）
+  window.addEventListener('pwa-installable', tryShowInstall)
+  installPromptTimer = setTimeout(tryShowInstall, 2500)
+
+  // 🔧 初始化每日检测状态
+  userStore.initDailyCheckStatus()
+
+  // 让首屏视图与数据请求先完成调度，再执行后台检测任务
+  await new Promise((resolve) => requestAnimationFrame(resolve))
 
   // 🔧 每日首次访问时进行Cookie状态检测
   try {
@@ -434,7 +434,7 @@ watch(route, (to, from) => {
     console.error('[App] 自动Cookie续期检测失败:', error)
   }
 
-  // 执行 Blabla 每日任务
+  // 执行 Blabla 每日任务（仅在有待执行账号时按需加载脚本）
   let blaProgressMessage = null
   try {
     const today = getBlaTodayKey()
@@ -443,81 +443,81 @@ watch(route, (to, from) => {
 
     if (pendingBlaUsers.length > 0) {
       console.log(`[App] 开始执行 Blabla 每日任务，待执行 ${pendingBlaUsers.length} 个账号...`)
-      if (blaUsers.length > 0) {
-        blaProgressMessage = new ProgressMessage(
-          `正在准备 BlaBla 任务，共 ${pendingBlaUsers.length} 个账号...`
+      const [{ runBlaTasks }, { notifyBlaRunCompletion }] = await Promise.all([
+        import('./utils/blaSigner'),
+        import('./utils/browserNotification'),
+      ])
+      blaProgressMessage = new ProgressMessage(
+        `正在准备 BlaBla 任务，共 ${pendingBlaUsers.length} 个账号...`
+      )
+      let successCount = 0
+      let failCount = 0
+      const blaSummaryLines = []
+      for (let index = 0; index < pendingBlaUsers.length; index++) {
+        const user = pendingBlaUsers[index]
+        console.log(`[App] 正在执行用户 ${user.name} 的 Blabla 任务...`)
+        blaProgressMessage.updateProgress(
+          (index / pendingBlaUsers.length) * 100,
+          `正在检查 ${user.name} 的 BlaBla 任务...`
         )
-        let successCount = 0
-        let failCount = 0
-        const blaSummaryLines = []
-        for (let index = 0; index < pendingBlaUsers.length; index++) {
-          const user = pendingBlaUsers[index]
-          console.log(`[App] 正在执行用户 ${user.name} 的 Blabla 任务...`)
-          blaProgressMessage.updateProgress(
-            (index / pendingBlaUsers.length) * 100,
-            `正在检查 ${user.name} 的 BlaBla 任务...`
-          )
-          const result = await runBlaTasks(user.cookie, {
-            exchangeEnabled: Boolean(user.blaCustomExchangeEnabled),
-            exchangeItems: user.blaMonthlyExchangeItems,
-            exchangeRecord: user.blaMonthlyExchangeRecord,
-            onProgress: ({ current, total, taskName, detail }) => {
-              const taskRatio = total > 0 ? current / total : 1
-              const progressPercentage = ((index + taskRatio) / pendingBlaUsers.length) * 100
-              blaProgressMessage.updateProgress(
-                progressPercentage,
-                `正在执行 ${user.name}: ${taskName}${detail ? ` - ${detail}` : ''}`
-              )
-            },
-          })
-          const lines = result.messages.join('\n')
-          console.log(`[App] 用户 ${user.name} 的 Blabla 任务结果:\n${lines}`)
-          if (result.success) successCount++
-          else failCount++
-          const userOverviewText = getBlaOverviewText(result.overview)
-          const exchangeSummaryText =
-            result.exchange?.attempted && result.exchange?.lastRedeemMessage
-              ? `；${result.exchange.lastRedeemMessage}`
-              : ''
-          blaSummaryLines.push(`${user.name}: ${userOverviewText}${exchangeSummaryText}`)
-          const executedAt = new Date().toLocaleString()
-          await userStore.updateUser(user.id, {
-            blaLastRun: executedAt,
-            blaLastResult: result.success ? 'success' : 'fail',
-            blaLastMessages: result.messages,
-            blaTaskOverview: result.overview || null,
-            ...(result.exchange?.attempted
-              ? {
-                  blaMonthlyExchangeRecord: result.exchange.record || {},
-                  blaLastRedeemAt: result.exchange.lastRedeemAt || new Date().toISOString(),
-                  blaLastRedeemMessage: result.exchange.lastRedeemMessage || '',
-                }
-              : {}),
-            ...(result.success ? { blaLastRunDateKey: today } : {}),
-          })
-          blaProgressMessage.updateProgress(
-            ((index + 1) / pendingBlaUsers.length) * 100,
-            `${user.name}: ${userOverviewText}`
-          )
-        }
-        const totalMsg = `BlaBla 每日任务完成：成功 ${successCount}，失败 ${failCount}`
-        showCustomMessage(totalMsg, failCount > 0 ? 'warning' : 'success')
-        notifyBlaRunCompletion({
-          successCount,
-          failCount,
-          totalCount: pendingBlaUsers.length,
-          lines: blaSummaryLines,
+        const result = await runBlaTasks(user.cookie, {
+          exchangeEnabled: Boolean(user.blaCustomExchangeEnabled),
+          exchangeItems: user.blaMonthlyExchangeItems,
+          exchangeRecord: user.blaMonthlyExchangeRecord,
+          onProgress: ({ current, total, taskName, detail }) => {
+            const taskRatio = total > 0 ? current / total : 1
+            const progressPercentage = ((index + taskRatio) / pendingBlaUsers.length) * 100
+            blaProgressMessage.updateProgress(
+              progressPercentage,
+              `正在执行 ${user.name}: ${taskName}${detail ? ` - ${detail}` : ''}`
+            )
+          },
         })
-        if (failCount > 0) {
-          blaProgressMessage.error(totalMsg, false)
-          setTimeout(() => blaProgressMessage?.hide(), 3000)
-        } else {
-          blaProgressMessage.complete(totalMsg)
-        }
-        console.log(`[App] ${totalMsg}`)
-      } else {
-        console.log('[App] 没有开启 Blabla 任务的用户')
+        const lines = result.messages.join('\n')
+        console.log(`[App] 用户 ${user.name} 的 Blabla 任务结果:\n${lines}`)
+        if (result.success) successCount++
+        else failCount++
+        const userOverviewText = getBlaOverviewText(result.overview)
+        const exchangeSummaryText =
+          result.exchange?.attempted && result.exchange?.lastRedeemMessage
+            ? `；${result.exchange.lastRedeemMessage}`
+            : ''
+        blaSummaryLines.push(`${user.name}: ${userOverviewText}${exchangeSummaryText}`)
+        const executedAt = new Date().toLocaleString()
+        await userStore.updateUser(user.id, {
+          blaLastRun: executedAt,
+          blaLastResult: result.success ? 'success' : 'fail',
+          blaLastMessages: result.messages,
+          blaTaskOverview: result.overview || null,
+          ...(result.exchange?.attempted
+            ? {
+                blaMonthlyExchangeRecord: result.exchange.record || {},
+                blaLastRedeemAt: result.exchange.lastRedeemAt || new Date().toISOString(),
+                blaLastRedeemMessage: result.exchange.lastRedeemMessage || '',
+              }
+            : {}),
+          ...(result.success ? { blaLastRunDateKey: today } : {}),
+        })
+        blaProgressMessage.updateProgress(
+          ((index + 1) / pendingBlaUsers.length) * 100,
+          `${user.name}: ${userOverviewText}`
+        )
       }
+      const totalMsg = `BlaBla 每日任务完成：成功 ${successCount}，失败 ${failCount}`
+      showCustomMessage(totalMsg, failCount > 0 ? 'warning' : 'success')
+      notifyBlaRunCompletion({
+        successCount,
+        failCount,
+        totalCount: pendingBlaUsers.length,
+        lines: blaSummaryLines,
+      })
+      if (failCount > 0) {
+        blaProgressMessage.error(totalMsg, false)
+        setTimeout(() => blaProgressMessage?.hide(), 3000)
+      } else {
+        blaProgressMessage.complete(totalMsg)
+      }
+      console.log(`[App] ${totalMsg}`)
     } else if (blaUsers.length > 0) {
       console.log('[App] 今日 BlaBla 任务均已执行，跳过')
     } else {
@@ -526,12 +526,16 @@ watch(route, (to, from) => {
   } catch (error) {
     console.error('[App] Blabla 每日任务执行失败:', error)
     blaProgressMessage?.error(`BlaBla 每日任务执行失败: ${error.message || '未知错误'}`)
-    notifyBlaRunCompletion({
-      successCount: 0,
-      failCount: 1,
-      totalCount: 1,
-      lines: [`执行失败: ${error.message || '未知错误'}`],
-    })
+    import('./utils/browserNotification')
+      .then(({ notifyBlaRunCompletion }) =>
+        notifyBlaRunCompletion({
+          successCount: 0,
+          failCount: 1,
+          totalCount: 1,
+          lines: [`执行失败: ${error.message || '未知错误'}`],
+        })
+      )
+      .catch(() => {})
   }
 })
 
@@ -566,15 +570,31 @@ const getActiveItemStyle = computed(() => {
   }
 })
 
-// 启动彩虹动画
-let rainbowInterval
-onMounted(() => {
-  rainbowInterval = setInterval(updateRainbowColor, 1000)
-})
+// 仅在启用彩虹模式时启动定时器，避免常态空跑
+let rainbowInterval = null
+watch(
+  () => navStore.isRainbowMode,
+  (enabled) => {
+    if (rainbowInterval) {
+      clearInterval(rainbowInterval)
+      rainbowInterval = null
+    }
+    if (enabled) {
+      rainbowInterval = setInterval(updateRainbowColor, 1000)
+    }
+  },
+  { immediate: true }
+)
 
 onBeforeUnmount(() => {
+  window.removeEventListener('pwa-installable', tryShowInstall)
+  if (installPromptTimer) {
+    clearTimeout(installPromptTimer)
+    installPromptTimer = null
+  }
   if (rainbowInterval) {
     clearInterval(rainbowInterval)
+    rainbowInterval = null
   }
 })
 </script>
@@ -625,7 +645,7 @@ body {
 
   .el-container {
     min-height: 100vh;
-  min-height: 100dvh;
+    min-height: 100dvh;
   }
 
   .el-header {
@@ -637,15 +657,15 @@ body {
     padding: 0;
     isolation: isolate; /* 创建新的层叠上下文，防止层级冲突 */
 
-      .header-content {
-        max-width: var(--app-max-width);
-        margin: 0 auto;
-        padding: var(--app-padding);
-        padding-bottom: 0;
-        // 刘海屏安全区：顶部/左右避开系统状态栏与手势区
-        padding-top: calc(var(--app-padding) + env(safe-area-inset-top, 0px));
-        padding-left: max(var(--app-padding), env(safe-area-inset-left, 0px));
-        padding-right: max(var(--app-padding), env(safe-area-inset-right, 0px));
+    .header-content {
+      max-width: var(--app-max-width);
+      margin: 0 auto;
+      padding: var(--app-padding);
+      padding-bottom: 0;
+      // 刘海屏安全区：顶部/左右避开系统状态栏与手势区
+      padding-top: calc(var(--app-padding) + env(safe-area-inset-top, 0px));
+      padding-left: max(var(--app-padding), env(safe-area-inset-left, 0px));
+      padding-right: max(var(--app-padding), env(safe-area-inset-right, 0px));
 
       .header-top {
         display: flex;
@@ -915,7 +935,7 @@ body {
                 0 0 20px var(--nav-glow-color, var(--el-menu-active-color));
               animation: shine 3s ease-in-out infinite;
               z-index: 3; /* 提高层级 */
-              will-change: background, opacity; /* 优化动画性能 */
+              will-change: transform, opacity; /* 仅合成层属性 */
               contain: layout style paint; /* 使用CSS containment优化渲染 */
             }
           }
@@ -962,7 +982,7 @@ body {
                 0 0 10px var(--nav-glow-color, var(--el-menu-active-color));
               animation: smallShine 3s ease-in-out infinite;
               z-index: 3; /* 提高层级 */
-              will-change: background, opacity; /* 优化动画性能 */
+              will-change: transform, opacity; /* 仅合成层属性 */
               contain: layout style paint; /* 使用CSS containment优化渲染 */
             }
 
@@ -996,112 +1016,46 @@ body {
       @keyframes glow {
         from {
           opacity: 0.6;
-          transform: translateX(-50%) scale(0.8);
-          box-shadow:
-            0 0 12px var(--nav-glow-color, var(--el-menu-active-color)),
-            0 0 20px var(--nav-glow-color, var(--el-menu-active-color)),
-            0 0 25px var(--nav-glow-color, var(--el-menu-active-color));
+          transform: translateX(-50%) scale(0.82);
         }
         to {
           opacity: 1;
-          transform: translateX(-50%) scale(1.2);
-          box-shadow:
-            0 0 15px var(--nav-glow-color, var(--el-menu-active-color)),
-            0 0 25px var(--nav-glow-color, var(--el-menu-active-color)),
-            0 0 30px var(--nav-glow-color, var(--el-menu-active-color));
+          transform: translateX(-50%) scale(1.18);
         }
       }
 
       @keyframes shine {
-        0% {
-          opacity: 0.7;
-          background: linear-gradient(
-            90deg,
-            transparent,
-            var(--nav-active-color, var(--el-menu-active-color)) 20%,
-            var(--nav-active-color, var(--el-menu-active-color)) 80%,
-            transparent
-          );
-          box-shadow: 0 0 10px var(--nav-glow-color, var(--el-menu-active-color));
+        0%,
+        100% {
+          opacity: 0.65;
+          transform: scaleX(0.92);
         }
         50% {
           opacity: 1;
-          background: linear-gradient(
-            90deg,
-            transparent,
-            var(--nav-active-color, var(--el-menu-active-color)) 40%,
-            var(--nav-active-color, var(--el-menu-active-color)) 60%,
-            transparent
-          );
-          box-shadow:
-            0 0 20px var(--nav-glow-color, var(--el-menu-active-color)),
-            0 0 30px var(--nav-glow-color, var(--el-menu-active-color));
-        }
-        100% {
-          opacity: 0.7;
-          background: linear-gradient(
-            90deg,
-            transparent,
-            var(--nav-active-color, var(--el-menu-active-color)) 20%,
-            var(--nav-active-color, var(--el-menu-active-color)) 80%,
-            transparent
-          );
-          box-shadow: 0 0 10px var(--nav-glow-color, var(--el-menu-active-color));
+          transform: scaleX(1);
         }
       }
 
       @keyframes smallGlow {
         from {
           opacity: 0.4;
-          transform: translateX(-50%) scale(0.8);
-          box-shadow:
-            0 0 8px var(--nav-glow-color, var(--el-menu-active-color)),
-            0 0 15px var(--nav-glow-color, var(--el-menu-active-color));
+          transform: translateX(-50%) scale(0.82);
         }
         to {
-          opacity: 0.8;
+          opacity: 0.85;
           transform: translateX(-50%) scale(1.1);
-          box-shadow:
-            0 0 10px var(--nav-glow-color, var(--el-menu-active-color)),
-            0 0 18px var(--nav-glow-color, var(--el-menu-active-color));
         }
       }
 
       @keyframes smallShine {
-        0% {
-          opacity: 0.5;
-          background: linear-gradient(
-            90deg,
-            transparent,
-            var(--nav-active-color, var(--el-menu-active-color)) 20%,
-            var(--nav-active-color, var(--el-menu-active-color)) 80%,
-            transparent
-          );
-          box-shadow: 0 0 5px var(--nav-glow-color, var(--el-menu-active-color));
+        0%,
+        100% {
+          opacity: 0.45;
+          transform: scaleX(0.92);
         }
         50% {
-          opacity: 0.8;
-          background: linear-gradient(
-            90deg,
-            transparent,
-            var(--nav-active-color, var(--el-menu-active-color)) 40%,
-            var(--nav-active-color, var(--el-menu-active-color)) 60%,
-            transparent
-          );
-          box-shadow:
-            0 0 8px var(--nav-glow-color, var(--el-menu-active-color)),
-            0 0 15px var(--nav-glow-color, var(--el-menu-active-color));
-        }
-        100% {
-          opacity: 0.5;
-          background: linear-gradient(
-            90deg,
-            transparent,
-            var(--nav-active-color, var(--el-menu-active-color)) 20%,
-            var(--nav-active-color, var(--el-menu-active-color)) 80%,
-            transparent
-          );
-          box-shadow: 0 0 5px var(--nav-glow-color, var(--el-menu-active-color));
+          opacity: 0.85;
+          transform: scaleX(1);
         }
       }
 
@@ -1258,28 +1212,28 @@ body {
     }
   }
 
-    .footer-content {
-      max-width: 1200px;
-      margin: 0 auto;
-      padding: 0 20px;
-      // 刘海屏安全区：底部避开手势条
-      padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
-      padding-left: max(20px, env(safe-area-inset-left, 0px));
-      padding-right: max(20px, env(safe-area-inset-right, 0px));
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      flex-wrap: wrap;
-      gap: 20px;
+  .footer-content {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0 20px;
+    // 刘海屏安全区：底部避开手势条
+    padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    padding-left: max(20px, env(safe-area-inset-left, 0px));
+    padding-right: max(20px, env(safe-area-inset-right, 0px));
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 20px;
 
-      @media screen and (max-width: 768px) {
-        flex-direction: column;
-        align-items: center;
-        text-align: center;
-        padding: 0 16px;
-        padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-      }
+    @media screen and (max-width: 768px) {
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      padding: 0 16px;
+      padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
     }
+  }
 
   .footer-section {
     display: flex;
@@ -1334,8 +1288,9 @@ body {
 
     .el-tag {
       cursor: pointer;
-      transition: all 0.2s ease-out;
-      will-change: transform, background-color;
+      transition:
+        transform 0.2s ease-out,
+        background-color 0.2s ease-out;
 
       &:hover {
         background-color: var(--hover-bg);
@@ -1354,7 +1309,6 @@ body {
       font-size: 14px;
       vertical-align: -0.125em;
       transition: transform 0.2s ease-out;
-      will-change: transform;
     }
 
     &:hover .github-icon,
@@ -1422,8 +1376,9 @@ body {
   .tech-stack .el-tag {
     margin: 0;
     cursor: help;
-    transition: all 0.2s ease-out;
-    will-change: transform, background-color;
+    transition:
+      transform 0.2s ease-out,
+      background-color 0.2s ease-out;
 
     &:hover {
       background-color: var(--hover-bg);

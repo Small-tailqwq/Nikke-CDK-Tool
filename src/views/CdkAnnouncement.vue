@@ -169,6 +169,10 @@
               :srcset="getImageSrcset(cdk.image)"
               :alt="cdk.name || '未命名CDK'"
               :loading="index < 4 ? 'eager' : 'lazy'"
+              :fetchpriority="index < 4 ? 'high' : undefined"
+              decoding="async"
+              width="320"
+              height="180"
             />
             <div v-else class="image-placeholder">
               <el-icon><Picture /></el-icon>
@@ -272,8 +276,6 @@ import {
   getGroupCodes,
   getGroupStatus,
   getGroupServers,
-  cdkEquals,
-  cdkIncludes,
 } from '../utils/fetchCdk'
 import type { CDK, SingleCDK, CDKGroup } from '../utils/fetchCdk'
 import { useRouter } from 'vue-router'
@@ -340,75 +342,73 @@ const selectedUserExchangeHistory = computed(() => {
   return exchangeStore.history.filter((record: any) => record.userId === filterForm.value.character)
 })
 
+// 预构建选中角色的已兑换 / 已失效 CDK 集合，避免渲染与排序时 O(N*H) 重复遍历
+const userExchangeCodeState = computed(() => {
+  const exchanged = new Set<string>()
+  const exhausted = new Set<string>()
+  for (const record of selectedUserExchangeHistory.value) {
+    const code = typeof record.cdk === 'string' ? record.cdk.toLowerCase() : ''
+    if (!code) continue
+    if (
+      record.success === true ||
+      record.source === '云端' ||
+      record.code === 1302016 ||
+      (typeof record.message === 'string' && record.message.includes('已兑换过'))
+    ) {
+      exchanged.add(code)
+    }
+    const msg = record.message || ''
+    if (record.code === 1302017 || msg.includes('使用次数已耗尽') || msg.includes('无效')) {
+      exhausted.add(code)
+    }
+  }
+  return { exchanged, exhausted }
+})
+
+const computeCdkExchangeStatus = (
+  cdk: CDK,
+  exchanged: Set<string>,
+  exhausted: Set<string>
+): '未兑换' | '部分兑换' | '已兑换' | '已失效' => {
+  if (isCDKGroup(cdk)) {
+    const groupCodes = getGroupCodes(cdk)
+    let exchangedCount = 0
+    let exhaustedCount = 0
+    for (const rawCode of groupCodes) {
+      const code = rawCode.toLowerCase()
+      if (exchanged.has(code)) exchangedCount++
+      if (exhausted.has(code)) exhaustedCount++
+    }
+    if (exchangedCount === 0) {
+      if (exhaustedCount > 0 && exhaustedCount === groupCodes.length) return '已失效'
+      return exhaustedCount > 0 ? '部分兑换' : '未兑换'
+    }
+    if (exchangedCount === groupCodes.length) return '已兑换'
+    return '部分兑换'
+  }
+
+  const code = cdk.code.toLowerCase()
+  if (exchanged.has(code)) return '已兑换'
+  if (exhausted.has(code)) return '已失效'
+  return '未兑换'
+}
+
+// 缓存每张卡片的兑换状态，模板与排序均直接 O(1) 查表
+const cdkExchangeStatusMap = computed(() => {
+  const map = new Map<string, '未兑换' | '部分兑换' | '已兑换' | '已失效'>()
+  if (!filterForm.value.character) return map
+  const { exchanged, exhausted } = userExchangeCodeState.value
+  for (const item of cdkList.value) {
+    if (isAdData(item)) continue
+    map.set(getCdkKey(item), computeCdkExchangeStatus(item, exchanged, exhausted))
+  }
+  return map
+})
+
 // 获取CDK的兑换状态（仅在选中角色时启用）
 const getCdkExchangeStatus = (cdk: CDK): '未兑换' | '部分兑换' | '已兑换' | '已失效' | null => {
   if (!filterForm.value.character) return null
-
-  if (isCDKGroup(cdk)) {
-    // CDK组合的兑换状态
-    const groupCodes = getGroupCodes(cdk)
-    // 使用Set去重，避免同一个CDK多次兑换导致重复计算
-    const exhaustedCodes = new Set<string>()
-    const exchangedCodes = new Set(
-      selectedUserExchangeHistory.value
-        .filter((record: any) => cdkIncludes(groupCodes, record.cdk))
-        .filter((record: any) => {
-          // 只计入真正成功或已在服务器兑换过的记录
-          if (record.success) return true
-          // 任何云端历史（source===云端）即视为已兑换（官方历史列表只出现已兑换）
-          if (record.source === '云端') return true
-          if (record.code === 1302016) return true // 服务器返回已兑换过
-          if (typeof record.message === 'string' && record.message.includes('已兑换过')) return true
-          return false
-        })
-        .map((record: any) => record.cdk)
-    )
-
-    // 统计失效（次数耗尽/无效）
-    selectedUserExchangeHistory.value
-      .filter((record: any) => cdkIncludes(groupCodes, record.cdk))
-      .forEach((record: any) => {
-        const msg = record.message || ''
-        if (record.code === 1302017 || msg.includes('使用次数已耗尽') || msg.includes('无效')) {
-          exhaustedCodes.add(record.cdk)
-        }
-      })
-
-    if (exchangedCodes.size === 0) {
-      // 若全部都被判定为失效（或存在失效且无成功），返回已失效
-      if (exhaustedCodes.size > 0 && exhaustedCodes.size === groupCodes.length) return '已失效'
-      if (exhaustedCodes.size === groupCodes.length) return '已失效'
-      return exhaustedCodes.size > 0 ? '部分兑换' : '未兑换'
-    } else if (exchangedCodes.size === groupCodes.length) {
-      return '已兑换'
-    } else {
-      // 如果剩余未兑换部分全部失效，也可视为已失效（但仍提示部分）
-      if (exhaustedCodes.size + exchangedCodes.size === groupCodes.length) return '部分兑换'
-      return '部分兑换'
-    }
-  } else {
-    // 单个CDK的兑换状态
-    let isExchanged = false
-    let isExhausted = false
-    selectedUserExchangeHistory.value.forEach((record: any) => {
-      if (!cdkEquals(record.cdk, cdk.code)) return
-      if (
-        record.success === true ||
-        record.source === '云端' ||
-        record.code === 1302016 ||
-        (typeof record.message === 'string' && record.message.includes('已兑换过'))
-      ) {
-        isExchanged = true
-      }
-      const msg = record.message || ''
-      if (record.code === 1302017 || msg.includes('使用次数已耗尽') || msg.includes('无效')) {
-        isExhausted = true
-      }
-    })
-    if (isExchanged) return '已兑换'
-    if (isExhausted) return '已失效'
-    return '未兑换'
-  }
+  return cdkExchangeStatusMap.value.get(getCdkKey(cdk)) ?? null
 }
 
 // 获取CDK的唯一标识
@@ -749,14 +749,10 @@ const autoSelectUnredeemedCdks = () => {
       (exchangeStatus === '未兑换' || exchangeStatus === '部分兑换') &&
       (status === '可用' || status === '部分可用')
     ) {
-      const groupCodes = getGroupCodes(cdk)
-      const redeemed = new Set(
-        selectedUserExchangeHistory.value
-          .filter((record: any) => cdkIncludes(groupCodes, record.cdk))
-          .map((record: any) => record.cdk.toLowerCase())
-      )
+      const { exchanged, exhausted } = userExchangeCodeState.value
       cdk.cdks.forEach((subCdk: SingleCDK) => {
-        if (subCdk.status === '可用' && !redeemed.has(subCdk.code.toLowerCase())) {
+        const lowerCode = subCdk.code.toLowerCase()
+        if (subCdk.status === '可用' && !exchanged.has(lowerCode) && !exhausted.has(lowerCode)) {
           selectedCdks.value.push(subCdk.code)
         }
       })
@@ -1087,11 +1083,8 @@ onBeforeUnmount(() => {
     background 0.28s ease,
     box-shadow 0.28s ease;
   background: var(--cdk-glass-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   display: flex;
   flex-direction: column;
-  will-change: transform;
   transform:
     rotateX(var(--tilt-x))
     rotateY(var(--tilt-y))
@@ -1111,6 +1104,12 @@ onBeforeUnmount(() => {
 
 @media (hover: hover) and (pointer: fine) {
   .single-card-wrapper.is-pointer-hovered .nikke-card {
+    will-change: transform;
+    transition:
+      transform 0.12s ease-out,
+      border-color 0.25s ease,
+      background 0.25s ease,
+      box-shadow 0.25s ease;
     transform:
       rotateX(var(--tilt-x))
       rotateY(var(--tilt-y))
@@ -1150,13 +1149,12 @@ onBeforeUnmount(() => {
   width: var(--checkbox-size);
   height: var(--checkbox-size);
   border-radius: 4px;
-  background: rgba(5, 6, 10, 0.7);
+  background: rgba(5, 6, 10, 0.78);
   border: 1.5px solid var(--cdk-border-hover);
-  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.3s ease;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
 
   &:hover {
     border-color: var(--el-color-primary);
@@ -1243,7 +1241,6 @@ onBeforeUnmount(() => {
     transform-origin: center center;
     filter: brightness(1);
     transition: transform 0.32s cubic-bezier(0.22, 0.61, 0.36, 1), filter 0.24s ease;
-    will-change: transform, filter;
   }
 
   .image-placeholder {
@@ -1278,10 +1275,9 @@ onBeforeUnmount(() => {
   text-transform: uppercase;
   color: #fff;
   z-index: 2;
-  backdrop-filter: blur(4px);
 
-  &.status-available { background: rgba(0, 212, 255, 0.85); }
-  &.status-unavailable { background: rgba(255, 51, 85, 0.85); }
+  &.status-available { background: rgba(0, 212, 255, 0.88); }
+  &.status-unavailable { background: rgba(255, 51, 85, 0.88); }
 }
 
 .exchange-status {
@@ -1295,11 +1291,10 @@ onBeforeUnmount(() => {
   font-family: var(--cdk-font-mono);
   color: #fff;
   z-index: 2;
-  backdrop-filter: blur(4px);
 
-  &.exchange-not-redeemed { background: rgba(0, 212, 255, 0.7); }
-  &.exchange-redeemed { background: rgba(108, 110, 114, 0.7); }
-  &.exchange-exhausted { background: rgba(240, 160, 48, 0.5); }
+  &.exchange-not-redeemed { background: rgba(0, 212, 255, 0.78); }
+  &.exchange-redeemed { background: rgba(108, 110, 114, 0.78); }
+  &.exchange-exhausted { background: rgba(240, 160, 48, 0.65); }
 }
 
 /* =============== 内容区 =============== */

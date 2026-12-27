@@ -1,31 +1,50 @@
 <template>
   <div
+    ref="groupCardRef"
     class="cdk-group-card-wrapper"
+    :class="[
+      statusClass,
+      {
+        'is-expanded': isExpanded || isClosing,
+        'is-catching': isCatching,
+      },
+    ]"
     data-card-tilt
     @pointerenter="onPointerEnter"
     @pointermove="onPointerMove"
     @pointerleave="onPointerLeave"
   >
+    <div v-if="group.cdks.length > 1" class="group-card-stack" aria-hidden="true">
+      <span class="stack-card stack-card-left"></span>
+      <span class="stack-card stack-card-right"></span>
+    </div>
     <!-- 主卡片 — NIKKE 玻璃卡 -->
     <div
       class="nikke-card"
       :class="{
-        available: getGroupStatus(group) === '可用',
-        unavailable: getGroupStatus(group) === '已过期',
-        'partially-available': getGroupStatus(group) === '部分可用',
+        available: groupStatus === '可用',
+        unavailable: groupStatus === '已过期',
+        'partially-available': groupStatus === '部分可用',
         expanding: isExpanded,
       }"
     >
       <!-- 复选框 -->
-      <div class="cdk-checkbox-wrapper">
+      <div
+        class="cdk-checkbox-wrapper"
+        :class="{
+          'is-checked': isGroupSelected,
+          'is-indeterminate': isGroupIndeterminate,
+        }"
+      >
         <el-checkbox
           v-model="isGroupSelected"
+          :indeterminate="isGroupIndeterminate"
           :aria-label="`选择 ${group.groupName || group.groupId} 的可用 CDK`"
-          :disabled="getGroupStatus(group) === '已过期'"
+          :disabled="groupStatus === '已过期'"
           class="cdk-checkbox"
+          :class="{ 'is-indeterminate': isGroupIndeterminate }"
           :show-label="false"
           @click.stop=""
-          @change="handleCheckboxChange"
         />
       </div>
 
@@ -47,6 +66,10 @@
           :srcset="getImageSrcset(group.image)"
           :alt="group.groupName || '未命名CDK组合'"
           :loading="imageLoading"
+          :fetchpriority="imageLoading === 'eager' ? 'high' : undefined"
+          decoding="async"
+          width="320"
+          height="180"
         />
         <div v-else class="image-placeholder">
           <el-icon><Picture /></el-icon>
@@ -58,12 +81,12 @@
           v-if="!(selectedUserExchangeHistory && exchangeStatus === '已兑换')"
           class="cdk-status"
           :class="{
-            'status-available': getGroupStatus(group) === '可用',
-            'status-unavailable': getGroupStatus(group) === '已过期',
-            'status-partially-available': getGroupStatus(group) === '部分可用',
+            'status-available': groupStatus === '可用',
+            'status-unavailable': groupStatus === '已过期',
+            'status-partially-available': groupStatus === '部分可用',
           }"
         >
-          {{ getGroupStatus(group) }}
+          {{ groupStatus }}
         </div>
 
         <!-- 兑换状态条（仅在选中角色时显示） -->
@@ -81,9 +104,18 @@
         </div>
 
         <!-- 组合标识 -->
-        <div class="group-badge">
+        <div
+          class="group-badge"
+          :class="{
+            'has-selection': selectedSubCount > 0,
+            'is-partial': isGroupIndeterminate,
+          }"
+        >
           <el-icon><Collection /></el-icon>
           <span>{{ group.cdks.length }}个CDK</span>
+          <span v-if="selectedSubCount > 0" class="group-selected-pill">
+            已选 {{ selectedSubCount }}
+          </span>
         </div>
       </div>
 
@@ -95,7 +127,7 @@
           <h4>包含CDK：</h4>
           <div class="cdk-codes-preview">
             <el-tag
-              v-for="cdkInfo in getDisplayCdkInfo()"
+              v-for="cdkInfo in displayCdkInfo"
               :key="cdkInfo.code"
               size="small"
               class="code-preview-tag"
@@ -105,17 +137,17 @@
             >
               {{ cdkInfo.code }}
             </el-tag>
-            <span v-if="hasMoreCodes()" class="more-indicator"> …… </span>
+            <span v-if="hasMoreCodes" class="more-indicator"> …… </span>
           </div>
         </div>
 
         <div class="group-total-reward">
           <h4>总奖励：</h4>
-          <p class="reward-text">{{ getTotalReward() }}</p>
+          <p class="reward-text">{{ totalReward }}</p>
         </div>
 
         <div class="cdk-servers">
-          <el-tag v-for="server in getGroupServers(group)" :key="server" size="small">
+          <el-tag v-for="server in groupServers" :key="server" size="small">
             {{ getServerName(server) }}
           </el-tag>
         </div>
@@ -146,20 +178,23 @@
             </div>
           </el-tooltip>
         </div>
-
-        <!-- Footer信息合并到content中 -->
-        <!-- CDK组合没有author字段，移除此部分 -->
       </div>
     </div>
 
     <!-- 遮罩层和展开的子CDK卡片 -->
     <teleport to="body">
-      <transition name="card-expand" appear>
+      <transition
+        name="card-expand"
+        appear
+        @leave="leaveOverlay"
+        @after-leave="finishClose"
+        @leave-cancelled="finishClose"
+      >
         <div
           v-if="isExpanded"
           ref="backdropRef"
           class="overlay-backdrop"
-          :class="{ 'is-fan': useFan }"
+          :class="{ 'is-fan': useFan, 'is-fanned': fanned }"
           tabindex="-1"
           role="dialog"
           aria-modal="true"
@@ -167,6 +202,7 @@
           @click="closeOverlay"
           @keydown="handleOverlayKeydown"
         >
+          <div class="overlay-scrim" aria-hidden="true"></div>
           <div class="overlay-container" @click.stop="">
             <div class="overlay-header">
               <h3 id="overlay-title">
@@ -182,12 +218,143 @@
               </div>
             </div>
 
+            <!-- 宽屏精确指针：手牌扇形展开（外槽负责位移/扇形/防抖热区，内层负责 3D 倾斜与按压反馈） -->
             <div
-              :class="useFan ? 'fan-stage' : 'sub-cards-container beautiful-scrollbar'"
-              :style="useFan ? fanStageStyle : undefined"
-              @pointerleave="activeIndex = -1"
-              @click.self="useFan && closeOverlay()"
+              v-if="useFan"
+              ref="fanStageRef"
+              class="fan-stage"
+              :style="fanStageStyle"
+              @pointerleave="onStagePointerLeave"
+              @click.self="closeOverlay"
             >
+              <div
+                v-for="(subCdk, index) in group.cdks"
+                :key="subCdk.code"
+                class="fan-card-slot"
+                :class="{
+                  'is-active': activeIndex === index,
+                  'is-settled': settled,
+                  'is-selected': isSubSelected(subCdk.code),
+                }"
+                :style="getFanSlotStyle(index)"
+                @pointerenter="onFanCardEnter(index)"
+                @click="toggleSubSelection(subCdk)"
+              >
+                <div
+                  class="sub-cdk-card fan-card-surface"
+                  :class="{
+                    available: subCdk.status === '可用',
+                    unavailable: subCdk.status === '已过期',
+                    'is-active': activeIndex === index,
+                    'is-selected': isSubSelected(subCdk.code),
+                  }"
+                  data-card-tilt="dynamic"
+                  role="checkbox"
+                  :aria-checked="isSubSelected(subCdk.code)"
+                  :aria-disabled="subCdk.status === '已过期'"
+                >
+                  <span class="sub-cdk-check" aria-hidden="true">
+                    <el-icon><Check /></el-icon>
+                  </span>
+
+                  <div class="sub-cdk-header">
+                    <h4>{{ subCdk.name || subCdk.code }}</h4>
+                    <div class="sub-cdk-status-group">
+                      <div
+                        v-if="
+                          !(
+                            selectedUserExchangeHistory &&
+                            getSubCdkExchangeStatus(subCdk.code) === '已兑换'
+                          )
+                        "
+                        class="sub-cdk-status"
+                        :class="{
+                          'status-available': subCdk.status === '可用',
+                          'status-unavailable': subCdk.status === '已过期',
+                        }"
+                      >
+                        {{ subCdk.status }}
+                      </div>
+
+                      <div
+                        v-if="getSubCdkExchangeStatus(subCdk.code)"
+                        class="sub-cdk-exchange-status"
+                        :class="{
+                          'exchange-not-redeemed':
+                            getSubCdkExchangeStatus(subCdk.code) === '未兑换',
+                          'exchange-redeemed': getSubCdkExchangeStatus(subCdk.code) === '已兑换',
+                          'exchange-exhausted': getSubCdkExchangeStatus(subCdk.code) === '已失效',
+                        }"
+                      >
+                        {{ getSubCdkExchangeStatus(subCdk.code) }}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="sub-cdk-code-section">
+                    <button
+                      type="button"
+                      class="code-tag el-tag el-tag--large el-tag--light el-tag--primary"
+                      :aria-label="`复制 ${subCdk.code}`"
+                      :class="{ copied: copiedCode === subCdk.code }"
+                      @click.stop="copyCdk(subCdk.code, $event)"
+                    >
+                      <span class="code-text" :style="'--char-count:' + subCdk.code.length">{{
+                        subCdk.code
+                      }}</span>
+                      <el-icon class="copy-icon"><Document /></el-icon>
+                    </button>
+                  </div>
+
+                  <div v-if="subCdk.reward" class="sub-cdk-reward">
+                    <h4>奖励内容：</h4>
+                    <p>{{ subCdk.reward }}</p>
+                  </div>
+
+                  <div class="sub-cdk-servers">
+                    <el-tag v-for="server in subCdk.servers" :key="server" size="small">
+                      {{ getServerName(server) }}
+                    </el-tag>
+                  </div>
+
+                  <div v-if="subCdk.note" class="sub-cdk-note" @click.stop="">
+                    <el-tooltip
+                      placement="top"
+                      :show-after="500"
+                      :teleported="true"
+                      popper-class="cdk-note-tooltip"
+                      :append-to-body="true"
+                    >
+                      <template #content>
+                        <div class="note-content" v-html="formatNoteContent(subCdk.note)"></div>
+                      </template>
+                      <div class="note-trigger">
+                        <el-icon class="note-icon"><InfoFilled /></el-icon>
+                        <span>备注</span>
+                      </div>
+                    </el-tooltip>
+                  </div>
+
+                  <div
+                    v-if="subCdk.author || subCdk.created"
+                    class="sub-cdk-meta"
+                    :class="{
+                      'has-space-for-row': shouldUseRowLayout(subCdk.author),
+                    }"
+                  >
+                    <span v-if="subCdk.author" class="sub-cdk-author"
+                      >贡献者：{{ subCdk.author }}</span
+                    >
+                    <span v-if="subCdk.created" class="sub-cdk-created"
+                      >收录时间：{{ subCdk.created }}</span
+                    >
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 窄屏/触屏：网格列表回落 -->
+            <div v-else class="sub-cards-container beautiful-scrollbar">
               <div
                 v-for="(subCdk, index) in group.cdks"
                 :key="subCdk.code"
@@ -195,16 +362,12 @@
                 :class="{
                   available: subCdk.status === '可用',
                   unavailable: subCdk.status === '已过期',
-                  'fan-card': useFan,
-                  'is-active': useFan && activeIndex === index,
                   'is-selected': isSubSelected(subCdk.code),
                 }"
-                :style="useFan ? getFanCardStyle(index) : { '--delay': index * 60 + 'ms' }"
-                :data-card-tilt="useFan ? '' : undefined"
+                :style="{ '--delay': Math.min(index, 8) * 45 + 'ms' }"
                 role="checkbox"
                 :aria-checked="isSubSelected(subCdk.code)"
                 :aria-disabled="subCdk.status === '已过期'"
-                @pointerenter="activeIndex = index"
                 @click="toggleSubSelection(subCdk)"
               >
                 <span class="sub-cdk-check" aria-hidden="true">
@@ -214,7 +377,6 @@
                 <div class="sub-cdk-header">
                   <h4>{{ subCdk.name || subCdk.code }}</h4>
                   <div class="sub-cdk-status-group">
-                    <!-- 状态条（已兑换时隐藏可用状态） -->
                     <div
                       v-if="
                         !(
@@ -231,13 +393,13 @@
                       {{ subCdk.status }}
                     </div>
 
-                    <!-- 兑换状态条（仅在选中角色时显示） -->
                     <div
                       v-if="getSubCdkExchangeStatus(subCdk.code)"
                       class="sub-cdk-exchange-status"
                       :class="{
                         'exchange-not-redeemed': getSubCdkExchangeStatus(subCdk.code) === '未兑换',
                         'exchange-redeemed': getSubCdkExchangeStatus(subCdk.code) === '已兑换',
+                        'exchange-exhausted': getSubCdkExchangeStatus(subCdk.code) === '已失效',
                       }"
                     >
                       {{ getSubCdkExchangeStatus(subCdk.code) }}
@@ -245,7 +407,6 @@
                   </div>
                 </div>
 
-                <!-- CDK代码区域 - 复用单个CDK卡片样式 -->
                 <div class="sub-cdk-code-section">
                   <button
                     type="button"
@@ -254,7 +415,9 @@
                     :class="{ copied: copiedCode === subCdk.code }"
                     @click.stop="copyCdk(subCdk.code, $event)"
                   >
-                    <span class="code-text" :style="'--char-count:'+subCdk.code.length">{{ subCdk.code }}</span>
+                    <span class="code-text" :style="'--char-count:' + subCdk.code.length">{{
+                      subCdk.code
+                    }}</span>
                     <el-icon class="copy-icon"><Document /></el-icon>
                   </button>
                 </div>
@@ -288,7 +451,6 @@
                   </el-tooltip>
                 </div>
 
-                <!-- 贡献者和收录时间 -->
                 <div
                   v-if="subCdk.author || subCdk.created"
                   class="sub-cdk-meta"
@@ -305,6 +467,10 @@
                 </div>
               </div>
             </div>
+
+            <p v-if="useFan" class="fan-hint" aria-hidden="true">
+              点击卡牌勾选 · ← / → 切换 · ESC 收起
+            </p>
           </div>
         </div>
       </transition>
@@ -320,7 +486,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import {
   Document,
   InfoFilled,
@@ -337,11 +503,9 @@ import {
   getGroupCodes,
   getGroupStatus,
   getGroupServers,
-  cdkEquals,
 } from '../utils/fetchCdk'
 import { showCustomMessage } from '../utils/customMessage'
 import { formatNoteContent } from '../utils/noteUtils'
-import type { CheckboxValueType } from 'element-plus'
 import { useCardTilt } from '@/composables/useCardTilt'
 import { useViewport } from '@/composables/useViewport'
 import ImageViewer from './ImageViewer.vue'
@@ -351,8 +515,8 @@ interface Props {
   group: CDKGroup
   imageLoading?: 'eager' | 'lazy'
   selectedCdks: string[]
-  exchangeStatus?: string | null // 新增兑换状态
-  selectedUserExchangeHistory?: any[] // 兑换历史记录
+  exchangeStatus?: string | null
+  selectedUserExchangeHistory?: any[]
 }
 
 interface Emits {
@@ -364,16 +528,82 @@ const emit = defineEmits<Emits>()
 
 const { onPointerEnter, onPointerMove, onPointerLeave } = useCardTilt()
 
+// ===== 缓存派生数据，避免模板与悬浮切换时重复计算 =====
+const groupStatus = computed(() => getGroupStatus(props.group))
+const groupServers = computed(() => getGroupServers(props.group))
+const totalReward = computed(() => getGroupTotalReward(props.group) || '暂无详细信息')
+const statusClass = computed(() => {
+  if (groupStatus.value === '可用') return 'status-is-available'
+  if (groupStatus.value === '部分可用') return 'status-is-partially'
+  return 'status-is-unavailable'
+})
+
+const MAX_PREVIEW_CODES = 6
+const hasMoreCodes = computed(() => props.group.cdks.length > MAX_PREVIEW_CODES)
+const displayCdkInfo = computed(() => {
+  const displayCount = hasMoreCodes.value ? MAX_PREVIEW_CODES - 1 : MAX_PREVIEW_CODES
+  return props.group.cdks.slice(0, displayCount).map((c) => ({
+    code: c.code,
+    status: c.status,
+  }))
+})
+
+const subCdkExchangeStatusMap = computed(() => {
+  const map = new Map<string, string>()
+  const history = props.selectedUserExchangeHistory
+  if (!history || history.length === 0) return map
+
+  const exchanged = new Set<string>()
+  const exhausted = new Set<string>()
+  for (const record of history) {
+    const code = typeof record.cdk === 'string' ? record.cdk.toLowerCase() : ''
+    if (!code) continue
+    if (
+      record.success === true ||
+      record.source === '云端' ||
+      record.code === 1302016 ||
+      (typeof record.message === 'string' && record.message.includes('已兑换过'))
+    ) {
+      exchanged.add(code)
+    }
+    const msg = record.message || ''
+    if (record.code === 1302017 || msg.includes('使用次数已耗尽') || msg.includes('无效')) {
+      exhausted.add(code)
+    }
+  }
+
+  for (const sub of props.group.cdks) {
+    const lower = sub.code.toLowerCase()
+    if (exchanged.has(lower)) map.set(sub.code, '已兑换')
+    else if (exhausted.has(lower)) map.set(sub.code, '已失效')
+    else map.set(sub.code, '未兑换')
+  }
+  return map
+})
+
+const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
+  return subCdkExchangeStatusMap.value.get(cdkCode) ?? null
+}
+
 // 展开状态
 const isExpanded = ref(false)
+const isClosing = ref(false)
+const isCatching = ref(false)
+const groupCardRef = ref<HTMLElement | null>(null)
+const fanStageRef = ref<HTMLElement | null>(null)
 
 const backdropRef = ref<HTMLElement | null>(null)
-useModalFocus(isExpanded, backdropRef)
+useModalFocus(
+  computed(() => isExpanded.value || isClosing.value),
+  backdropRef
+)
 
 // ===== 扇形展开 =====
 const { width: viewportWidth, finePointer } = useViewport()
 const FAN_CARD_WIDTH = 236
 const FAN_CARD_HEIGHT = 312
+const FAN_STAGE_TOP = 64
+const DEAL_STAGGER_MS = 26
 
 // 宽屏 + 精确指针才使用扇形，触屏和窄屏回落为列表
 const useFan = computed(
@@ -381,50 +611,75 @@ const useFan = computed(
 )
 
 const activeIndex = ref(-1)
-const fanned = ref(false) // 入场：先叠成一摞，再散开
-const settled = ref(false) // 入场结束后取消逐张延迟，悬浮跟手
+const fanned = ref(false) // 入场：先叠成一摞落在源卡片位置，再散开成扇形
+const settled = ref(false) // 入场结束后取消逐张延迟，悬浮瞬时跟手
+const dealOrigin = ref({ x: 0, y: 44, scale: 0.72 })
+
 let settleTimer: ReturnType<typeof setTimeout> | null = null
+let catchTimer: ReturnType<typeof setTimeout> | null = null
+let fanFrame = 0
+let closeAnimations: Animation[] = []
+let openedAt = 0
 
 const fanGeometry = computed(() => {
   const n = props.group.cdks.length
   const mid = (n - 1) / 2
   const stageWidth = Math.min(viewportWidth.value - 80, 1160)
-  // 相邻两张的水平间距：铺满舞台，同时保留手牌式的重叠
+  // 相邻两张的水平间距：尽量舒展，同时保留手牌式的重叠层次
   const spacing =
     n > 1
-      ? Math.max(
-          48,
-          Math.min(FAN_CARD_WIDTH * 0.72, (stageWidth - FAN_CARD_WIDTH - 40) / (n - 1))
-        )
+      ? Math.max(52, Math.min(FAN_CARD_WIDTH * 0.76, (stageWidth - FAN_CARD_WIDTH - 48) / (n - 1)))
       : 0
-  const angleStep = n > 1 ? Math.min(9, 44 / (n - 1)) : 0
-  const maxDrop = Math.min(56, 16 * mid)
+  const angleStep = n > 1 ? Math.min(8, 38 / (n - 1)) : 0
+  const maxDrop = Math.min(50, 14 * mid)
   const dropK = mid > 0 ? maxDrop / (mid * mid) : 0
-  // 悬浮时邻居让位的距离
-  const push = Math.max(0, Math.min(90, FAN_CARD_WIDTH * 1.06 - spacing) * 0.5)
+  // 悬浮时邻居让位的距离：确保当前悬浮卡牌完整露出，无遮挡
+  const push = Math.max(24, Math.min(96, FAN_CARD_WIDTH * 1.08 - spacing) * 0.56)
   return { n, mid, spacing, angleStep, dropK, maxDrop, push }
 })
 
 const fanStageStyle = computed(() => ({
   '--fan-card-w': FAN_CARD_WIDTH + 'px',
   '--fan-card-h': FAN_CARD_HEIGHT + 'px',
-  height: FAN_CARD_HEIGHT + fanGeometry.value.maxDrop + 110 + 'px',
+  height: FAN_CARD_HEIGHT + fanGeometry.value.maxDrop + 104 + 'px',
 }))
 
-const getFanCardStyle = (index: number) => {
+const computeSourceOffset = () => {
+  const stage = fanStageRef.value
+  const source = groupCardRef.value?.getBoundingClientRect()
+  if (!stage || !source) {
+    return { x: 0, y: 44, scale: 0.72 }
+  }
+  const stageRect = stage.getBoundingClientRect()
+  const scale = Math.max(
+    0.52,
+    Math.min(0.88, Math.min(source.width / FAN_CARD_WIDTH, source.height / FAN_CARD_HEIGHT) * 0.76)
+  )
+  const x = source.left + source.width / 2 - (stageRect.left + stageRect.width / 2)
+  // 卡片围绕高度的 85% 旋转，换算使缩放中心精确落在源组合卡片中心
+  const y =
+    source.top +
+    source.height / 2 +
+    FAN_CARD_HEIGHT * 0.35 * scale -
+    (stageRect.top + FAN_STAGE_TOP + FAN_CARD_HEIGHT * 0.85)
+  return { x, y, scale }
+}
+
+const getFanSlotStyle = (index: number) => {
   const { mid, spacing, angleStep, dropK, push } = fanGeometry.value
   const offset = index - mid
   const active = activeIndex.value
 
   if (!fanned.value) {
+    const { x, y, scale } = dealOrigin.value
     return {
-      '--x': '0px',
-      '--y': '48px',
-      '--r': `${(offset * 1.2).toFixed(2)}deg`,
-      '--s': '0.92',
+      '--x': `${x.toFixed(1)}px`,
+      '--y': `${y.toFixed(1)}px`,
+      '--r': `${(offset * 1.4).toFixed(2)}deg`,
+      '--s': scale.toFixed(3),
       '--delay': '0ms',
       zIndex: index + 1,
-      opacity: 0,
+      opacity: 0.01,
     }
   }
 
@@ -434,65 +689,251 @@ const getFanCardStyle = (index: number) => {
   let s = 1
   let z = index + 1
 
+  const selected = isSubSelected(props.group.cdks[index].code)
+
   if (active >= 0) {
     if (index === active) {
-      y -= 44
-      r *= 0.25
-      s = 1.07
+      // 悬浮卡牌柔和上浮、几乎摆正，方便阅读与复制
+      y -= selected ? 44 : 38
+      r *= 0.12
+      s = 1.065
       z = 100
     } else {
       const dist = index - active
-      const falloff = 1 / Math.abs(dist)
+      const distAbs = Math.abs(dist)
+      const falloff = Math.pow(0.62, distAbs - 1)
       x += Math.sign(dist) * push * falloff
-      y += 10 * falloff
+      y += 9 * falloff - (selected ? 10 : 0)
+      // 邻近手牌自然向外微微侧倾让位
+      r += Math.sign(dist) * 2.8 * falloff
+      s = 0.985
     }
+  } else if (selected) {
+    // 已勾选的卡牌像选中的手牌一样微微浮出牌阵
+    y -= 12
   }
 
+  const instant = settled.value || active >= 0
   return {
     '--x': `${x.toFixed(1)}px`,
     '--y': `${y.toFixed(1)}px`,
     '--r': `${r.toFixed(2)}deg`,
     '--s': String(s),
-    '--delay': settled.value ? '0ms' : `${index * 40}ms`,
+    '--delay': instant ? '0ms' : `${Math.min(index, 8) * DEAL_STAGGER_MS}ms`,
     zIndex: z,
+    opacity: 1,
   }
 }
 
-let openedAt = 0
+const onFanCardEnter = (index: number) => {
+  if (isClosing.value) return
+  activeIndex.value = index
+  if (fanned.value && !settled.value) {
+    settled.value = true
+    if (settleTimer) {
+      clearTimeout(settleTimer)
+      settleTimer = null
+    }
+  }
+}
 
-const startFanIn = () => {
+const onStagePointerLeave = () => {
+  activeIndex.value = -1
+}
+
+const startFanIn = async () => {
   openedAt = performance.now()
   fanned.value = false
   settled.value = false
   activeIndex.value = -1
-  if (settleTimer) clearTimeout(settleTimer)
-  // 双 rAF：先绘制叠放状态，再触发散开过渡
-  requestAnimationFrame(() =>
-    requestAnimationFrame(() => {
+  if (settleTimer) {
+    clearTimeout(settleTimer)
+    settleTimer = null
+  }
+  cancelAnimationFrame(fanFrame)
+
+  await nextTick()
+  if (!isExpanded.value) return
+
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (reducedMotion || !useFan.value) {
+    fanned.value = true
+    settled.value = true
+    return
+  }
+
+  dealOrigin.value = computeSourceOffset()
+
+  // 双 rAF：确保浏览器先提交源卡片叠放位置，再平滑发牌展开
+  fanFrame = requestAnimationFrame(() => {
+    fanFrame = requestAnimationFrame(() => {
+      fanFrame = 0
+      if (!isExpanded.value) return
       fanned.value = true
       settleTimer = setTimeout(
         () => {
           settled.value = true
+          settleTimer = null
         },
-        props.group.cdks.length * 40 + 600
+        Math.min(props.group.cdks.length, 8) * DEAL_STAGGER_MS + 420
       )
     })
-  )
+  })
 }
 
 watch(isExpanded, (val) => {
   if (val) {
     document.body.style.overflow = 'hidden'
     startFanIn()
-  } else {
-    document.body.style.overflow = ''
-    activeIndex.value = -1
   }
 })
 
+const leaveOverlay = (element: Element, done: () => void) => {
+  const overlay = element as HTMLElement
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const stage = overlay.querySelector<HTMLElement>('.fan-stage')
+  const scrim = overlay.querySelector<HTMLElement>('.overlay-scrim')
+  const header = overlay.querySelector<HTMLElement>('.overlay-header')
+  const hint = overlay.querySelector<HTMLElement>('.fan-hint')
+  const source = groupCardRef.value?.getBoundingClientRect()
+
+  const animate = (
+    target: HTMLElement | null,
+    frames: Parameters<HTMLElement['animate']>[0],
+    options: Exclude<Parameters<HTMLElement['animate']>[1], number | undefined>
+  ) => {
+    if (!target) return null
+    const animation = target.animate(frames, { fill: 'forwards', ...options })
+    closeAnimations.push(animation)
+    return animation
+  }
+
+  if (reducedMotion || !stage || !source) {
+    if (!reducedMotion) {
+      animate(
+        overlay.querySelector<HTMLElement>('.overlay-container'),
+        [
+          { transform: 'scale(1) translateY(0)', opacity: 1 },
+          { transform: 'scale(0.96) translateY(10px)', opacity: 0 },
+        ],
+        { duration: 200, easing: 'cubic-bezier(0.4, 0, 1, 1)' }
+      )
+    }
+    const fade = animate(
+      overlay,
+      [{ opacity: getComputedStyle(overlay).opacity }, { opacity: 0 }],
+      {
+        duration: reducedMotion ? 110 : 200,
+        easing: 'ease-out',
+      }
+    )
+    if (fade) fade.onfinish = done
+    else done()
+    return
+  }
+
+  const stageRect = stage.getBoundingClientRect()
+  const scale = Math.max(
+    0.52,
+    Math.min(0.88, Math.min(source.width / FAN_CARD_WIDTH, source.height / FAN_CARD_HEIGHT) * 0.76)
+  )
+  const targetX = source.left + source.width / 2 - (stageRect.left + stageRect.width / 2)
+  const targetY =
+    source.top +
+    source.height / 2 +
+    FAN_CARD_HEIGHT * 0.35 * scale -
+    (stageRect.top + FAN_STAGE_TOP + FAN_CARD_HEIGHT * 0.85)
+
+  const slots = [...stage.querySelectorAll<HTMLElement>('.fan-card-slot')]
+  const duration = 430
+  const stagger = 14
+  const totalDuration = duration + Math.min(Math.max(slots.length - 1, 0), 6) * stagger
+
+  slots.forEach((slot, index) => {
+    const current = getComputedStyle(slot)
+    const rotation = (index - (slots.length - 1) / 2) * 1.4
+    animate(
+      slot,
+      [
+        { transform: current.transform, opacity: current.opacity },
+        {
+          transform: `translate3d(0, 12px, 0) rotate(${rotation}deg) scale(0.9)`,
+          opacity: 1,
+          offset: 0.34,
+        },
+        {
+          transform: `translate3d(${targetX}px, ${targetY}px, 0) rotate(${rotation}deg) scale(${scale})`,
+          opacity: 1,
+          offset: 0.9,
+        },
+        {
+          transform: `translate3d(${targetX}px, ${targetY}px, 0) rotate(${rotation}deg) scale(${scale * 0.9})`,
+          opacity: 0,
+        },
+      ],
+      {
+        duration,
+        delay: Math.min(index, 6) * stagger,
+        easing: 'cubic-bezier(0.32, 0, 0.2, 1)',
+        fill: 'both',
+      }
+    )
+  })
+
+  animate(
+    header,
+    [
+      { opacity: 1, transform: 'translateY(0)' },
+      { opacity: 0, transform: 'translateY(-8px)' },
+    ],
+    {
+      duration: 150,
+      easing: 'ease-out',
+    }
+  )
+  animate(hint, [{ opacity: 1 }, { opacity: 0 }], {
+    duration: 120,
+    easing: 'ease-out',
+  })
+  // 仅对独立遮罩层做纯 opacity 过渡，避免逐帧重算 backdrop-filter 导致掉帧
+  const scrimAnim = animate(scrim || overlay, [{ opacity: 1 }, { opacity: 0 }], {
+    duration: totalDuration,
+    easing: 'cubic-bezier(0.32, 0, 0.2, 1)',
+  })
+  if (scrimAnim) scrimAnim.onfinish = done
+  else done()
+}
+
+const finishClose = () => {
+  closeAnimations.forEach((animation) => animation.cancel())
+  closeAnimations = []
+  isClosing.value = false
+  activeIndex.value = -1
+  fanned.value = false
+  settled.value = false
+  document.body.style.overflow = ''
+
+  // 卡牌回落到源卡组时触发一次轻盈的“接住”微弹反馈
+  if (useFan.value && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (catchTimer) clearTimeout(catchTimer)
+    isCatching.value = true
+    catchTimer = setTimeout(() => {
+      isCatching.value = false
+      catchTimer = null
+    }, 280)
+  }
+
+  groupCardRef.value
+    ?.querySelector<HTMLButtonElement>('.expand-button button')
+    ?.focus({ preventScroll: true })
+}
+
 onBeforeUnmount(() => {
+  cancelAnimationFrame(fanFrame)
   if (settleTimer) clearTimeout(settleTimer)
-  if (isExpanded.value) document.body.style.overflow = ''
+  if (catchTimer) clearTimeout(catchTimer)
+  closeAnimations.forEach((animation) => animation.cancel())
+  if (isExpanded.value || isClosing.value) document.body.style.overflow = ''
 })
 
 // ===== 子卡片单独选择 =====
@@ -503,9 +944,9 @@ const selectedSubCount = computed(
 )
 
 const toggleSubSelection = (subCdk: { code: string; status: string }) => {
-  if (subCdk.status === '已过期') return
+  if (isClosing.value || subCdk.status === '已过期') return
   // 打开瞬间的同一次点击/双击不应落到刚出现的卡片上
-  if (performance.now() - openedAt < 400) return
+  if (performance.now() - openedAt < 260) return
   const selected = props.selectedCdks.includes(subCdk.code)
   emit(
     'update:selectedCdks',
@@ -516,6 +957,7 @@ const toggleSubSelection = (subCdk: { code: string; status: string }) => {
 }
 
 const handleOverlayKeydown = (e: KeyboardEvent) => {
+  if (isClosing.value) return
   const n = props.group.cdks.length
   if (e.key === 'Escape') {
     closeOverlay()
@@ -526,6 +968,7 @@ const handleOverlayKeydown = (e: KeyboardEvent) => {
     const step = e.key === 'ArrowRight' ? 1 : -1
     const current = activeIndex.value < 0 ? (step > 0 ? -1 : n) : activeIndex.value
     activeIndex.value = (current + step + n) % n
+    settled.value = true
     return
   }
   if ((e.key === 'Enter' || e.key === ' ') && activeIndex.value >= 0) {
@@ -552,67 +995,61 @@ function openViewer(image: string) {
 }
 
 function getEarliestGroupCreated(): string {
-  return props.group.cdks
-    .map((cdk) => cdk.created)
-    .filter((created): created is string => Boolean(created))
-    .sort((a, b) => a.localeCompare(b))[0] || ''
+  return (
+    props.group.cdks
+      .map((cdk) => cdk.created)
+      .filter((created): created is string => Boolean(created))
+      .sort((a, b) => a.localeCompare(b))[0] || ''
+  )
 }
+
+// 组合中可用的 CDK 代码列表
+const availableGroupCodes = computed(() =>
+  props.group.cdks.filter((cdk) => cdk.status === '可用').map((cdk) => cdk.code)
+)
+
+const selectedAvailableCount = computed(
+  () => availableGroupCodes.value.filter((code) => props.selectedCdks.includes(code)).length
+)
 
 // 是否选中整个组合（智能判断）
 const isGroupSelected = computed({
   get() {
-    const groupStatus = getGroupStatus(props.group)
-
-    if (groupStatus === '可用') {
-      // 全部可用时，需要选中所有CDK
-      const groupCodes = getGroupCodes(props.group)
-      return groupCodes.every((code) => props.selectedCdks.includes(code))
-    } else if (groupStatus === '部分可用') {
-      // 部分可用时，需要选中所有可用的CDK
-      const availableCodes = getAvailableGroupCodes()
-      return (
-        availableCodes.length > 0 &&
-        availableCodes.every((code) => props.selectedCdks.includes(code))
-      )
-    } else {
-      // 全部过期时，永远不选中
-      return false
-    }
+    return (
+      availableGroupCodes.value.length > 0 &&
+      selectedAvailableCount.value === availableGroupCodes.value.length
+    )
   },
   set(value: boolean) {
     handleGroupSelection(value)
   },
 })
 
-// 获取组合中可用的CDK代码
-const getAvailableGroupCodes = (): string[] => {
-  return props.group.cdks.filter((cdk) => cdk.status === '可用').map((cdk) => cdk.code)
-}
+// 是否处于部分勾选的中间态
+const isGroupIndeterminate = computed(
+  () =>
+    selectedAvailableCount.value > 0 &&
+    selectedAvailableCount.value < availableGroupCodes.value.length
+)
 
-// 处理组合选择
 const handleGroupSelection = (value: boolean) => {
   const groupCodes = getGroupCodes(props.group)
-  const availableCodes = getAvailableGroupCodes()
   let newSelected = [...props.selectedCdks]
 
   if (value) {
-    // 智能选择：如果全部可用，选择所有；如果部分可用，只选择可用的
-    const codesToSelect = getGroupStatus(props.group) === '可用' ? groupCodes : availableCodes
-
+    const codesToSelect = groupStatus.value === '可用' ? groupCodes : availableGroupCodes.value
     codesToSelect.forEach((code) => {
       if (!newSelected.includes(code)) {
         newSelected.push(code)
       }
     })
   } else {
-    // 取消选中所有相关CDK（包括已过期的）
     newSelected = newSelected.filter((code) => !groupCodes.includes(code))
   }
 
   emit('update:selectedCdks', newSelected)
 }
 
-// 获取服务器名称
 const getServerName = (server: string): string => {
   const serverNames: Record<string, string> = {
     global: '国际服',
@@ -622,28 +1059,23 @@ const getServerName = (server: string): string => {
   return serverNames[server] || server
 }
 
-// 获取总奖励
-const getTotalReward = (): string => {
-  return getGroupTotalReward(props.group) || '暂无详细信息'
-}
-
-// 切换展开状态
 const toggleExpanded = () => {
-  isExpanded.value = !isExpanded.value
+  if (isClosing.value) return
+  if (isExpanded.value) closeOverlay()
+  else isExpanded.value = true
 }
 
-// 关闭遮罩层
 const closeOverlay = () => {
+  if (!isExpanded.value || isClosing.value) return
+  cancelAnimationFrame(fanFrame)
+  if (settleTimer) {
+    clearTimeout(settleTimer)
+    settleTimer = null
+  }
+  isClosing.value = true
   isExpanded.value = false
 }
 
-// 处理复选框变更
-const handleCheckboxChange = (value: CheckboxValueType) => {
-  // 复选框变更事件，阻止卡片点击事件
-  handleGroupSelection(!!value)
-}
-
-// 复制CDK相关功能 - 复用单个CDK卡片的实现
 const fallbackCopyTextToClipboard = (code: string, e: MouseEvent) => {
   const textArea = document.createElement('textarea')
   textArea.value = code
@@ -686,12 +1118,10 @@ const handleCopySuccess = (code: string, e: MouseEvent) => {
   tagElement.style.setProperty('--y', `${y}px`)
 
   copiedCode.value = code
-
-  // 使用统一的右上角自定义消息
   showCustomMessage()
 
   setTimeout(() => {
-    copiedCode.value = null
+    if (copiedCode.value === code) copiedCode.value = null
   }, 1500)
 }
 
@@ -712,60 +1142,8 @@ const copyCdk = async (code: string, e: MouseEvent) => {
   }
 }
 
-// 获取要显示的CDK信息（最多显示2行）
-const getDisplayCdkInfo = (): Array<{ code: string; status: string }> => {
-  // 计算每个CDK标签的大概字符长度，动态决定每行能显示几个
-  const maxPerRow = 3 // 更保守的估算，每行最多3个CDK标签
-  const maxTotal = maxPerRow * 2 // 2行最多6个
-
-  // 如果有超出的，预留位置给省略号
-  const displayCount = props.group.cdks.length > maxTotal ? maxTotal - 1 : maxTotal
-
-  return props.group.cdks.slice(0, displayCount).map((c) => ({
-    code: c.code,
-    status: c.status,
-  }))
-}
-
-// 是否有更多CDK代码
-const hasMoreCodes = (): boolean => {
-  const maxPerRow = 3
-  const maxTotal = maxPerRow * 2
-  return props.group.cdks.length > maxTotal
-}
-
-// 判断是否应该使用行布局
 const shouldUseRowLayout = (author?: string): boolean => {
-  // 如果作者名称为空或者很短（小于10个字符），使用行布局
   return !author || author.length < 10
-}
-
-// 获取单个子CDK的兑换状态
-const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
-  if (!props.selectedUserExchangeHistory || props.selectedUserExchangeHistory.length === 0) {
-    return null
-  }
-
-  let isExchanged = false
-  let isExhausted = false
-  props.selectedUserExchangeHistory.forEach((record: any) => {
-    if (!cdkEquals(record.cdk, cdkCode)) return
-    if (
-      record.success === true ||
-      record.source === '云端' ||
-      record.code === 1302016 ||
-      (typeof record.message === 'string' && record.message.includes('已兑换过'))
-    ) {
-      isExchanged = true
-    }
-    const msg = record.message || ''
-    if (record.code === 1302017 || msg.includes('使用次数已耗尽') || msg.includes('无效')) {
-      isExhausted = true
-    }
-  })
-  if (isExchanged) return '已兑换'
-  if (isExhausted) return '已失效'
-  return '未兑换'
 }
 </script>
 
@@ -777,14 +1155,123 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   --shadow-x: 0px;
   --shadow-y: 0px;
   --shadow-blur: 0px;
+  --stack-border: var(--cdk-border-available);
+  --stack-tint: rgba(0, 212, 255, 0.09);
   position: relative;
   z-index: 1;
   height: 100%;
   perspective: 800px;
 
+  &.status-is-partially {
+    --stack-border: var(--cdk-border-partially);
+    --stack-tint: rgba(240, 160, 48, 0.09);
+  }
+
+  &.status-is-unavailable {
+    --stack-border: var(--cdk-border-unavailable);
+    --stack-tint: rgba(255, 51, 85, 0.08);
+  }
+
   &.is-pointer-hovered,
   &:focus-within {
     z-index: 6;
+  }
+
+  &.is-catching .nikke-card {
+    animation: deckCatch 0.28s cubic-bezier(0.22, 1.35, 0.36, 1);
+  }
+}
+
+@keyframes deckCatch {
+  0% {
+    transform: scale(0.975) translateY(2px);
+  }
+  55% {
+    transform: scale(1.018) translateY(-2px);
+  }
+  100% {
+    transform: scale(1) translateY(0);
+  }
+}
+
+.group-card-stack {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: opacity 0.22s ease;
+}
+
+.stack-card {
+  position: absolute;
+  inset: 10px 8px;
+  border: 1px solid var(--stack-border);
+  border-radius: var(--cdk-card-radius, 12px);
+  background: var(--cdk-overlay-bg);
+  box-shadow: 0 8px 18px rgba(5, 8, 15, 0.2);
+  transform-origin: 50% 80%;
+  transition:
+    transform 0.38s cubic-bezier(0.22, 1.25, 0.36, 1),
+    border-color 0.25s ease,
+    box-shadow 0.28s ease;
+
+  &::before {
+    content: '';
+    position: absolute;
+    inset: 12px;
+    border: 1px solid var(--cdk-glass-border);
+    border-radius: 6px;
+    background: linear-gradient(150deg, var(--stack-tint), transparent 62%);
+  }
+}
+
+.stack-card-left {
+  transform: translate3d(-4px, 2px, 0) rotate(-2.2deg);
+}
+
+.stack-card-right {
+  transform: translate3d(4px, 2px, 0) rotate(2.2deg);
+}
+
+.is-expanded .group-card-stack {
+  opacity: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  // 第一阶段：悬浮卡组任意位置，背后牌堆轻盈舒展，提示“这是多卡卡组”
+  .cdk-group-card-wrapper.is-pointer-hovered:not(.is-expanded) {
+    .stack-card {
+      will-change: transform;
+      box-shadow: 0 12px 24px rgba(5, 8, 15, 0.28);
+    }
+
+    .stack-card-left {
+      transform: translate3d(-11%, -4px, 0) rotate(-5.5deg);
+    }
+
+    .stack-card-right {
+      transform: translate3d(11%, -4px, 0) rotate(5.5deg);
+    }
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (min-width: 900px) {
+  // 第二阶段：聚焦或悬浮“查看详情”按钮，背后牌堆弹性大角度展开预告发牌
+  .cdk-group-card-wrapper:not(.is-expanded):has(
+      .expand-button .el-button:hover,
+      .expand-button .el-button:focus-visible
+    ) {
+    .stack-card {
+      border-color: var(--cdk-border-hover);
+      box-shadow: 0 16px 28px rgba(5, 8, 15, 0.34);
+    }
+
+    .stack-card-left {
+      transform: translate3d(-22%, -11px, 0) rotate(-9.5deg);
+    }
+
+    .stack-card-right {
+      transform: translate3d(22%, -11px, 0) rotate(9.5deg);
+    }
   }
 }
 
@@ -794,27 +1281,20 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   border-radius: var(--cdk-card-radius, 12px);
   border: 1px solid var(--cdk-glass-border);
   transition:
-    transform 0.32s cubic-bezier(0.25, 0.46, 0.45, 0.94),
-    border-color 0.28s ease,
-    background 0.28s ease,
-    box-shadow 0.32s ease;
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.25s ease,
+    background 0.25s ease,
+    box-shadow 0.28s ease;
   background: var(--cdk-glass-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   z-index: 2;
   display: flex;
   flex-direction: column;
   height: 100%;
-  will-change: transform;
-  transform:
-    rotateX(var(--tilt-x))
-    rotateY(var(--tilt-y))
-    translateY(0px)
-    scale(1);
+  transform: rotateX(var(--tilt-x)) rotateY(var(--tilt-y)) translateY(0px) scale(1);
   box-shadow: 0 18px 28px rgba(5, 8, 15, 0.18);
 
   &.expanding {
-    transform: scale(1.03);
+    transform: scale(1.02);
     z-index: 3000;
   }
 
@@ -823,7 +1303,7 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   }
 
   &.unavailable {
-    opacity: 0.8; /* 调整过期卡片的不透明度，避免亮色模式下过于暗淡 */
+    opacity: 0.8;
     border-color: var(--cdk-border-unavailable);
   }
 
@@ -834,16 +1314,18 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
 
 @media (hover: hover) and (pointer: fine) {
   .cdk-group-card-wrapper.is-pointer-hovered .nikke-card {
-    transform:
-      rotateX(var(--tilt-x))
-      rotateY(var(--tilt-y))
-      translateY(-8px)
-      scale(1.028);
+    will-change: transform;
+    transition:
+      transform 0.12s ease-out,
+      border-color 0.25s ease,
+      background 0.25s ease,
+      box-shadow 0.25s ease;
+    transform: rotateX(var(--tilt-x)) rotateY(var(--tilt-y)) translateY(-8px) scale(1.028);
     border-color: var(--cdk-border-hover);
     background: var(--cdk-glass-hover-bg);
     box-shadow:
       var(--shadow-x) var(--shadow-y) var(--shadow-blur) rgba(5, 8, 15, 0.32),
-      var(--cdk-state-shadow, 0 0 0 rgba(0,0,0,0));
+      var(--cdk-state-shadow, 0 0 0 rgba(0, 0, 0, 0));
   }
 
   .cdk-group-card-wrapper.is-pointer-hovered .nikke-card.available {
@@ -878,17 +1360,24 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   width: var(--checkbox-size);
   height: var(--checkbox-size);
   border-radius: 4px;
-  background: rgba(5, 6, 10, 0.7);
+  background: rgba(5, 6, 10, 0.78);
   border: 1.5px solid var(--cdk-border-hover);
-  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.3s ease;
+  transition:
+    border-color 0.25s ease,
+    box-shadow 0.25s ease;
 
   &:hover {
     border-color: var(--el-color-primary);
     box-shadow: 0 0 8px rgba(0, 212, 255, 0.15);
+  }
+
+  &.is-indeterminate,
+  &.is-checked {
+    border-color: #00d4ff;
+    box-shadow: 0 0 8px rgba(0, 212, 255, 0.25);
   }
 }
 
@@ -919,6 +1408,31 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     z-index: 2;
   }
 
+  &.is-indeterminate:not(.is-checked) {
+    &::after {
+      content: '';
+      position: absolute;
+      inset: 1px;
+      background: #00d4ff;
+      border-radius: 3px;
+      z-index: 2;
+    }
+
+    &::before {
+      content: '';
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 56%;
+      height: 2px;
+      border-radius: 1px;
+      background: #05060a;
+      transform: translate(-50%, -50%);
+      z-index: 3;
+      pointer-events: none;
+    }
+  }
+
   :deep(.el-checkbox__input) {
     width: 100%;
     height: 100%;
@@ -937,10 +1451,14 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
       box-shadow: none !important;
       opacity: 0 !important;
 
-      &::after { content: none !important; }
+      &::after {
+        content: none !important;
+      }
     }
 
-    .el-checkbox__label { display: none; }
+    .el-checkbox__label {
+      display: none;
+    }
   }
 }
 
@@ -971,8 +1489,9 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     transform: scale(1);
     transform-origin: center center;
     filter: brightness(1);
-    transition: transform 0.32s cubic-bezier(0.22, 0.61, 0.36, 1), filter 0.24s ease;
-    will-change: transform, filter;
+    transition:
+      transform 0.32s cubic-bezier(0.22, 0.61, 0.36, 1),
+      filter 0.24s ease;
   }
 
   .image-placeholder {
@@ -989,17 +1508,13 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     font-weight: 500;
     z-index: 1;
 
-    .el-icon { font-size: 22px; }
+    .el-icon {
+      font-size: 22px;
+    }
   }
 
-  @media screen and (max-width: 768px) { height: 110px; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .nikke-card,
-  .cdk-image img {
-    transition: none !important;
-    animation: none !important;
+  @media screen and (max-width: 768px) {
+    height: 110px;
   }
 }
 
@@ -1017,11 +1532,16 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   text-transform: uppercase;
   color: #fff;
   z-index: 2;
-  backdrop-filter: blur(4px);
 
-  &.status-available { background: rgba(0, 212, 255, 0.85); }
-  &.status-unavailable { background: rgba(255, 51, 85, 0.85); }
-  &.status-partially-available { background: rgba(240, 160, 48, 0.85); }
+  &.status-available {
+    background: rgba(0, 212, 255, 0.88);
+  }
+  &.status-unavailable {
+    background: rgba(255, 51, 85, 0.88);
+  }
+  &.status-partially-available {
+    background: rgba(240, 160, 48, 0.88);
+  }
 }
 
 .exchange-status {
@@ -1035,12 +1555,19 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   font-family: var(--cdk-font-mono);
   color: #fff;
   z-index: 2;
-  backdrop-filter: blur(4px);
 
-  &.exchange-not-redeemed { background: rgba(0, 212, 255, 0.7); }
-  &.exchange-partially-redeemed { background: rgba(240, 160, 48, 0.7); }
-  &.exchange-redeemed { background: rgba(108, 110, 114, 0.7); }
-  &.exchange-exhausted { background: rgba(240, 160, 48, 0.5); }
+  &.exchange-not-redeemed {
+    background: rgba(0, 212, 255, 0.78);
+  }
+  &.exchange-partially-redeemed {
+    background: rgba(240, 160, 48, 0.78);
+  }
+  &.exchange-redeemed {
+    background: rgba(108, 110, 114, 0.78);
+  }
+  &.exchange-exhausted {
+    background: rgba(240, 160, 48, 0.65);
+  }
 }
 
 .group-badge {
@@ -1053,15 +1580,34 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   font-weight: 600;
   font-family: var(--cdk-font-mono);
   color: #00d4ff;
-  background: rgba(0, 212, 255, 0.12);
-  border: 1px solid rgba(0, 212, 255, 0.15);
-  backdrop-filter: blur(4px);
+  background: rgba(5, 16, 26, 0.76);
+  border: 1px solid rgba(0, 212, 255, 0.25);
   display: flex;
   align-items: center;
   gap: 4px;
   z-index: 2;
+  transition:
+    border-color 0.2s ease,
+    background 0.2s ease;
 
-  .el-icon { font-size: 12px; }
+  &.has-selection {
+    border-color: rgba(0, 212, 255, 0.55);
+    background: rgba(5, 22, 36, 0.86);
+  }
+
+  .group-selected-pill {
+    margin-left: 2px;
+    padding: 0 5px;
+    border-radius: 3px;
+    background: rgba(0, 212, 255, 0.2);
+    color: #7eeeff;
+    font-size: 10px;
+    line-height: 1.5;
+  }
+
+  .el-icon {
+    font-size: 12px;
+  }
 }
 
 /* =============== 内容区 =============== */
@@ -1157,7 +1703,9 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     font-size: 12px !important;
   }
 
-  span { line-height: 1; }
+  span {
+    line-height: 1;
+  }
 }
 
 .expand-button {
@@ -1175,23 +1723,36 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
 /* =============== 遮罩层 =============== */
 .overlay-backdrop {
   position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(5, 6, 10, 0.8);
-  backdrop-filter: blur(12px);
+  inset: 0;
   z-index: 2500;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
 
-  @media screen and (max-width: 768px) { padding: 12px; align-items: flex-start; }
-  @media screen and (max-width: 480px) { padding: 8px; }
+  @media screen and (max-width: 768px) {
+    padding: 12px;
+    align-items: flex-start;
+  }
+  @media screen and (max-width: 480px) {
+    padding: 8px;
+  }
+}
+
+// 独立的背景遮罩层：backdrop-filter 静态保持，出入场只做纯 GPU opacity 过渡
+.overlay-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(5, 6, 10, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: none;
+  z-index: 0;
 }
 
 .overlay-container {
+  position: relative;
+  z-index: 1;
   background: var(--cdk-overlay-bg);
   border: 1px solid var(--cdk-overlay-border);
   border-radius: 16px;
@@ -1203,9 +1764,15 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   flex-direction: column;
   overflow: hidden;
 
-  @media screen and (max-width: 768px) { border-radius: 12px; max-height: 95vh; }
+  @media screen and (max-width: 768px) {
+    border-radius: 12px;
+    max-height: 95vh;
+  }
   @media screen and (max-width: 480px) {
-    border-radius: 8px; max-height: 100vh; height: 100%; width: 100%;
+    border-radius: 8px;
+    max-height: 100vh;
+    height: 100%;
+    width: 100%;
   }
 }
 
@@ -1243,7 +1810,10 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   border-radius: 999px;
   color: var(--el-text-color-secondary);
   border: 1px solid var(--cdk-glass-border);
-  transition: color 0.2s ease, border-color 0.2s ease, background 0.2s ease;
+  transition:
+    color 0.2s ease,
+    border-color 0.2s ease,
+    background 0.2s ease;
 
   &.active {
     color: #00d4ff;
@@ -1265,54 +1835,128 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     max-width: 760px;
     width: 100%;
     margin: 0 auto;
-    padding: 0 8px 8px;
+    padding: 0 8px 6px;
+    opacity: 0;
+    transform: translateY(-10px);
+    transition:
+      opacity 0.26s ease 0.06s,
+      transform 0.3s cubic-bezier(0.22, 1, 0.36, 1) 0.06s;
 
     h3 {
       color: #fff;
-      text-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
+      text-shadow: 0 2px 12px rgba(0, 0, 0, 0.55);
     }
   }
 
   .overlay-selected-count:not(.active) {
-    color: rgba(255, 255, 255, 0.7);
-    border-color: rgba(255, 255, 255, 0.2);
+    color: rgba(255, 255, 255, 0.72);
+    border-color: rgba(255, 255, 255, 0.22);
   }
+}
+
+.overlay-backdrop.is-fan.is-fanned .overlay-container .overlay-header {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 .fan-stage {
   position: relative;
   width: 100%;
   flex-shrink: 0;
-  // 卡片基准点放在舞台底部中心偏上
-  padding-top: 70px;
+  padding-top: 64px;
 }
 
-.sub-cdk-card.fan-card {
+.fan-hint {
+  margin: 4px 0 0;
+  text-align: center;
+  font-size: 12px;
+  letter-spacing: 0.4px;
+  color: rgba(255, 255, 255, 0.5);
+  user-select: none;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(6px);
+  transition:
+    opacity 0.28s ease 0.16s,
+    transform 0.28s ease 0.16s;
+}
+
+.overlay-backdrop.is-fan.is-fanned .fan-hint {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+// 外槽：负责发牌路径、扇形角度、悬浮上浮与邻居让位，带透明底部桥接热区防止边缘抽搐
+.fan-card-slot {
   position: absolute;
   left: 50%;
-  top: 70px;
+  top: 64px;
   width: var(--fan-card-w);
   height: var(--fan-card-h);
   margin-left: calc(var(--fan-card-w) / -2);
+  transform-origin: 50% 85%;
+  transform: translate3d(var(--x), var(--y), 0) rotate(var(--r)) scale(var(--s));
+  transition:
+    transform 0.44s cubic-bezier(0.2, 1.08, 0.28, 1) var(--delay, 0ms),
+    opacity 0.28s ease var(--delay, 0ms);
+  will-change: transform;
+
+  &.is-settled {
+    transition:
+      transform 0.32s cubic-bezier(0.22, 1.1, 0.36, 1),
+      opacity 0.2s ease;
+  }
+
+  &.is-active {
+    transition:
+      transform 0.28s cubic-bezier(0.22, 1.14, 0.36, 1),
+      opacity 0.2s ease;
+
+    // 向下延伸透明命中桥接区，上浮 38px 后指针仍停留在原位置不会触发抖动
+    &::before {
+      content: '';
+      position: absolute;
+      inset: -4px -8px -48px -8px;
+      pointer-events: auto;
+    }
+  }
+}
+
+// 内层卡面：负责跟手 3D 倾斜、指针追光高光与点击按压弹性，与外槽位移互不抢占 transition
+.sub-cdk-card.fan-card-surface {
+  width: 100%;
+  height: 100%;
   box-sizing: border-box;
   overflow: hidden;
   cursor: pointer;
-  // 不透明背景：重叠的卡片不再逐层做 backdrop-filter，开销稳定
+  // 不透明背景：重叠卡片无需逐层 backdrop-filter，渲染性能稳定
   background: var(--cdk-overlay-bg);
   animation: none;
-  transform-origin: 50% 85%;
-  // 扇形位置 + 跟随指针的 3D 倾斜（--tilt-* 由 useCardTilt 写入）
-  transform: translate3d(var(--x), var(--y), 0) rotate(var(--r)) perspective(900px)
-    rotateX(calc(var(--tilt-x, 0deg) * 0.7)) rotateY(calc(var(--tilt-y, 0deg) * 0.7))
-    scale(var(--s));
-  box-shadow: -6px 10px 24px rgba(0, 0, 0, 0.35);
+  transform-style: preserve-3d;
+  transform: perspective(900px) rotateX(calc(var(--tilt-x, 0deg) * 0.38))
+    rotateY(calc(var(--tilt-y, 0deg) * 0.38)) scale(1);
+  box-shadow: -6px 10px 24px rgba(0, 0, 0, 0.36);
   transition:
-    transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) var(--delay, 0ms),
-    opacity 0.35s ease var(--delay, 0ms),
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 0.25s ease,
-    border-color 0.25s ease;
-  will-change: transform;
+    border-color 0.22s ease;
   contain: layout paint;
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    opacity: 0;
+    background: radial-gradient(
+      circle at var(--pointer-x, 50%) var(--pointer-y, 20%),
+      rgba(255, 255, 255, 0.16) 0%,
+      rgba(255, 255, 255, 0.04) 38%,
+      transparent 68%
+    );
+    transition: opacity 0.24s ease;
+  }
 
   .sub-cdk-reward p {
     display: -webkit-box;
@@ -1327,28 +1971,19 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   }
 
   &.is-active {
+    // 悬浮时内层 3D 倾斜使用短缓动，跟手且不拖沓
     transition:
-      transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1),
-      box-shadow 0.25s ease,
-      border-color 0.25s ease;
+      transform 0.09s ease-out,
+      box-shadow 0.22s ease,
+      border-color 0.22s ease;
     box-shadow:
-      var(--shadow-x, 0px) calc(var(--shadow-y, 10px) + 18px) calc(var(--shadow-blur, 28px) + 20px)
-        rgba(0, 0, 0, 0.45),
+      var(--shadow-x, 0px) calc(var(--shadow-y, 10px) + 18px) calc(var(--shadow-blur, 28px) + 18px)
+        rgba(0, 0, 0, 0.46),
       var(--cdk-state-glow, 0 0 0 rgba(0, 0, 0, 0));
     border-color: var(--cdk-border-hover);
 
-    // 倾斜时的高光，随指针纵向位置变化
     &::after {
-      content: '';
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      pointer-events: none;
-      background: linear-gradient(
-        160deg,
-        rgba(255, 255, 255, calc((var(--img-brightness, 1) - 0.8) * 0.18)) 0%,
-        transparent 55%
-      );
+      opacity: 1;
     }
 
     &.available {
@@ -1360,6 +1995,13 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
       --cdk-state-glow: var(--cdk-glow-red);
       border-color: var(--cdk-border-unavailable-hover);
     }
+  }
+
+  // 点击勾选时的物理按压感
+  &:not(.unavailable):active {
+    transform: perspective(900px) rotateX(calc(var(--tilt-x, 0deg) * 0.28))
+      rotateY(calc(var(--tilt-y, 0deg) * 0.28)) scale(0.975);
+    transition: transform 0.08s ease-out;
   }
 
   &.unavailable {
@@ -1395,7 +2037,11 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     justify-content: center;
     color: transparent;
     font-size: 12px;
-    transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
+    transition:
+      background 0.18s ease,
+      border-color 0.18s ease,
+      color 0.18s ease,
+      transform 0.22s cubic-bezier(0.22, 1.4, 0.36, 1);
   }
 
   &.unavailable .sub-cdk-check {
@@ -1413,14 +2059,8 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
       background: #00d4ff;
       border-color: #00d4ff;
       color: #05060a;
-      transform: scale(1.08);
+      transform: scale(1.1);
     }
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .sub-cdk-card.fan-card {
-    transition: opacity 0.2s ease !important;
   }
 }
 
@@ -1438,21 +2078,33 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   border: 1px solid var(--cdk-glass-border);
   border-radius: 10px;
   padding: 14px;
-  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  animation: cardRise 0.5s cubic-bezier(0.25, 0.46, 0.45, 0.94) var(--delay, 0ms) both;
+  transition:
+    transform 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.22s ease,
+    box-shadow 0.24s ease;
+  animation: cardRise 0.42s cubic-bezier(0.22, 1, 0.36, 1) var(--delay, 0ms) both;
   display: flex;
   flex-direction: column;
 
-  &.available { border-color: var(--cdk-border-available); }
-  &.unavailable { opacity: 0.8; border-color: var(--cdk-border-unavailable); }
+  &.available {
+    border-color: var(--cdk-border-available);
+  }
+  &.unavailable {
+    opacity: 0.8;
+    border-color: var(--cdk-border-unavailable);
+  }
 
   .sub-cdk-header {
     margin-bottom: 10px;
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
+    gap: 8px;
 
     h4 {
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
       margin: 0;
       font-size: 14px;
       font-weight: 600;
@@ -1462,9 +2114,11 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
 
   .sub-cdk-status-group {
     display: flex;
+    flex-shrink: 0;
     flex-direction: column;
     gap: 3px;
     align-items: flex-end;
+    white-space: nowrap;
   }
 
   .sub-cdk-status {
@@ -1475,8 +2129,12 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     font-family: var(--cdk-font-mono);
     color: #fff;
 
-    &.status-available { background: rgba(0, 212, 255, 0.8); }
-    &.status-unavailable { background: rgba(255, 51, 85, 0.8); }
+    &.status-available {
+      background: rgba(0, 212, 255, 0.85);
+    }
+    &.status-unavailable {
+      background: rgba(255, 51, 85, 0.85);
+    }
   }
 
   .sub-cdk-exchange-status {
@@ -1487,8 +2145,15 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     font-family: var(--cdk-font-mono);
     color: #fff;
 
-    &.exchange-not-redeemed { background: rgba(0, 212, 255, 0.6); }
-    &.exchange-redeemed { background: rgba(108, 110, 114, 0.6); }
+    &.exchange-not-redeemed {
+      background: rgba(0, 212, 255, 0.72);
+    }
+    &.exchange-redeemed {
+      background: rgba(108, 110, 114, 0.72);
+    }
+    &.exchange-exhausted {
+      background: rgba(240, 160, 48, 0.65);
+    }
   }
 
   .sub-cdk-code-section {
@@ -1505,7 +2170,9 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
       font-family: var(--cdk-font-mono);
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.3s;
+      transition:
+        border-color 0.25s ease,
+        transform 0.18s ease;
 
       &:focus-visible {
         outline: 2px solid var(--el-color-primary);
@@ -1515,7 +2182,9 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
       .code-text {
         position: relative;
         z-index: 1;
-        transition: color 0.35s, clip-path 0.35s;
+        transition:
+          color 0.35s,
+          clip-path 0.35s;
       }
 
       .copy-icon {
@@ -1584,42 +2253,79 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
     cursor: pointer;
     margin-top: 6px;
 
-    .note-icon { font-size: 12px !important; }
+    .note-icon {
+      font-size: 12px !important;
+    }
   }
 }
 
 /* =============== 动画 =============== */
-.card-expand-enter-active { transition: all 0.5s cubic-bezier(0.4, 0, 0.2, 1); }
-.card-expand-leave-active { transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); }
-.card-expand-enter-from { opacity: 0; }
-.card-expand-leave-to { opacity: 0; }
-.card-expand-enter-from .overlay-container { transform: scale(0.9) translateY(30px); opacity: 0; }
-.card-expand-leave-to .overlay-container { transform: scale(0.95) translateY(10px); opacity: 0; }
+.card-expand-enter-active {
+  transition: opacity 0.24s ease-out;
+
+  .overlay-container {
+    transition:
+      transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.24s ease-out;
+  }
+}
+
+.card-expand-enter-from {
+  opacity: 0;
+}
+
+// 仅在网格弹窗模式下对容器整体做缩放入场，扇形模式由卡牌自身从源卡片位置起飞
+.card-expand-enter-from:not(.is-fan) .overlay-container {
+  transform: scale(0.94) translateY(20px);
+  opacity: 0;
+}
+
+.card-expand-leave-active .overlay-container {
+  pointer-events: none;
+}
 
 @keyframes typeReveal {
-  from { clip-path: inset(0 100% 0 0); }
-  to { clip-path: inset(0 0 0 0); }
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .sub-cdk-card:not(.fan-card):hover {
+  .sub-cdk-card:not(.fan-card-surface):hover {
     transform: translateY(-4px) scale(1.015);
     border-color: var(--cdk-border-hover);
     box-shadow: 0 18px 30px rgba(5, 8, 15, 0.2);
   }
 
-  .sub-cdk-card.available:not(.fan-card):hover {
+  .sub-cdk-card.available:not(.fan-card-surface):hover {
     border-color: var(--cdk-border-available-hover);
     box-shadow:
       0 18px 30px rgba(5, 8, 15, 0.2),
       var(--cdk-glow-cyan);
   }
 
-  .sub-cdk-card.unavailable:not(.fan-card):hover {
+  .sub-cdk-card.unavailable:not(.fan-card-surface):hover {
     border-color: var(--cdk-border-unavailable-hover);
     box-shadow:
       0 18px 30px rgba(5, 8, 15, 0.2),
       var(--cdk-glow-red);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nikke-card,
+  .cdk-image img,
+  .stack-card,
+  .group-card-stack,
+  .fan-card-slot,
+  .sub-cdk-card.fan-card-surface,
+  .overlay-header,
+  .fan-hint {
+    transition: none !important;
+    animation: none !important;
   }
 }
 
@@ -1633,10 +2339,14 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   border-top: 1px solid var(--cdk-glass-border);
 }
 
-.sub-cdk-author { font-size: 11px; color: var(--el-text-color-secondary); }
-.sub-cdk-created { font-size: 11px; color: var(--el-text-color-secondary); }
-
-/* 备注 tooltip 的样式在 theme.scss（.cdk-note-tooltip），popper 被传送到 body 外，组件内样式无法正确命中 */
+.sub-cdk-author {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+.sub-cdk-created {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
 
 .note-trigger {
   display: flex;
@@ -1646,6 +2356,8 @@ const getSubCdkExchangeStatus = (cdkCode: string): string | null => {
   transition: color 0.3s ease;
   color: var(--el-text-color-secondary);
 
-  &:hover { color: #00d4ff; }
+  &:hover {
+    color: #00d4ff;
+  }
 }
 </style>

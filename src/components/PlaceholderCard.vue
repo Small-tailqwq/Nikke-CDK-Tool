@@ -7,7 +7,7 @@
     <div class="placeholder-notice">
       <!-- 小doro表情 -->
       <div class="doro-avatar">
-        <img src="/doro_icon.webp" alt="Doro" class="doro-icon" />
+        <img :src="doroIconUrl" alt="Doro" class="doro-icon" decoding="async" />
         <div class="doro-expression">😢</div>
       </div>
 
@@ -38,6 +38,8 @@
 <script setup lang="ts">
 import { InfoFilled, ArrowRight } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+
+const doroIconUrl = `${import.meta.env.BASE_URL}doro_icon.webp`
 
 // Props (保留原有接口兼容性)
 interface Props {

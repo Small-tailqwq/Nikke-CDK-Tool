@@ -57,7 +57,9 @@ const getItemStyle = (index: number) => {
     width: position ? `${position.width}px` : '100%',
     opacity: position ? '1' : '0',
     transition: layoutReady.value ? undefined : 'none',
-    transform: position ? `translate(${position.left}px, ${position.top}px)` : 'translateY(20px)',
+    transform: position
+      ? `translate3d(${position.left}px, ${position.top}px, 0)`
+      : 'translate3d(0, 20px, 0)',
   }
 }
 
@@ -95,12 +97,16 @@ function calculateLayout() {
   }
 
   // Batch width writes before measuring heights: one layout, no per-card read/write cycle.
+  const widthPx = `${itemWidth}px`
   for (const item of items) {
-    if (item.style.width !== `${itemWidth}px`) item.style.width = `${itemWidth}px`
+    if (item.style.width !== widthPx) item.style.width = widthPx
   }
   const heights = new Array(count).fill(padding)
   const positions = items.map((item) => {
-    const column = heights.indexOf(Math.min(...heights))
+    let column = 0
+    for (let i = 1; i < heights.length; i++) {
+      if (heights[i] < heights[column]) column = i
+    }
     const position = {
       left: padding + column * (itemWidth + props.gap),
       top: heights[column],
@@ -116,35 +122,42 @@ function calculateLayout() {
   containerHeight.value = items.length ? Math.max(...heights) - props.gap + padding : 0
   // 首次定位直接落在目标位置，避免所有卡片从视口顶部移动并触发离屏图片加载。
   if (items.length && !layoutReady.value && !transitionFrame) {
-    transitionFrame = requestAnimationFrame(() => { layoutReady.value = true })
+    transitionFrame = requestAnimationFrame(() => {
+      transitionFrame = 0
+      layoutReady.value = true
+    })
   }
 }
 
-watch(() => props.items.map((item, index) => props.getItemKey(item, index)), scheduleLayout, {
-  flush: 'post',
-})
+watch(
+  () => props.items.map((item, index) => props.getItemKey(item, index)).join('|'),
+  scheduleLayout,
+  { flush: 'post' }
+)
 watch(() => [props.columnWidth, props.gap, props.edgePadding], scheduleLayout, { flush: 'post' })
 
 onMounted(() => {
   mounted = true
   observer = new ResizeObserver((entries) => {
     for (const entry of entries) {
+      if (layoutFrame) break
       const element = entry.target as HTMLElement
+      const box = entry.borderBoxSize?.[0]
       if (element === containerRef.value) {
-        if (element.clientWidth !== lastContainerWidth) scheduleLayout()
+        const nextWidth = box ? Math.round(box.inlineSize) : element.clientWidth
+        if (nextWidth !== lastContainerWidth) scheduleLayout()
         continue
       }
       const previous = observedSizes.get(element)
-      if (
-        previous &&
-        (element.offsetWidth !== previous.width || element.offsetHeight !== previous.height)
-      ) {
+      if (!previous) continue
+      const nextWidth = box ? Math.round(box.inlineSize) : element.offsetWidth
+      const nextHeight = box ? Math.round(box.blockSize) : element.offsetHeight
+      if (Math.abs(nextWidth - previous.width) > 0.5 || Math.abs(nextHeight - previous.height) > 0.5) {
         scheduleLayout()
       }
     }
   })
   if (containerRef.value) observer.observe(containerRef.value)
-  window.addEventListener('resize', scheduleLayout)
   scheduleLayout()
 })
 
@@ -154,7 +167,6 @@ onUnmounted(() => {
   cancelAnimationFrame(transitionFrame)
   observer?.disconnect()
   observedSizes.clear()
-  window.removeEventListener('resize', scheduleLayout)
 })
 
 defineExpose({ recalculate: scheduleLayout })
@@ -168,6 +180,7 @@ defineExpose({ recalculate: scheduleLayout })
 
 .masonry-item {
   box-sizing: border-box;
+  contain: layout style;
   transition:
     transform 0.25s ease,
     opacity 0.2s ease;
@@ -178,6 +191,7 @@ defineExpose({ recalculate: scheduleLayout })
 .masonry-item:focus-within {
   z-index: 20;
 }
+
 @media (prefers-reduced-motion: reduce) {
   .masonry-layout,
   .masonry-item {

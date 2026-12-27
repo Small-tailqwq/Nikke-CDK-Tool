@@ -37,6 +37,9 @@
             :src="getImageUrl(adData.image)"
             :srcset="getImageSrcset(adData.image)"
             :alt="adData.groupName || '广告'"
+            decoding="async"
+            width="320"
+            height="180"
           />
           <div v-else class="image-placeholder">
             <el-icon><Picture /></el-icon>
@@ -97,6 +100,7 @@ const props = defineProps<Props>()
 const adCardRef = ref<HTMLElement>()
 const isBlocked = ref(false)
 const detector = ref<AdBlockDetector>()
+let initialCheckTimer: ReturnType<typeof setTimeout> | null = null
 
 // 组件挂载后开始检测
 onMounted(async () => {
@@ -115,7 +119,8 @@ onMounted(async () => {
     })
 
     // 立即检查一次
-    setTimeout(() => {
+    initialCheckTimer = setTimeout(() => {
+      initialCheckTimer = null
       if (detector.value) {
         isBlocked.value = detector.value.check()
       }
@@ -125,6 +130,10 @@ onMounted(async () => {
 
 // 组件卸载时清理
 onUnmounted(() => {
+  if (initialCheckTimer) {
+    clearTimeout(initialCheckTimer)
+    initialCheckTimer = null
+  }
   if (detector.value) {
     detector.value.destroy()
   }

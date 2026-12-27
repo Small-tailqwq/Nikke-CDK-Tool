@@ -83,6 +83,15 @@ const prefetchRouteModules = () => {
 }
 
 if (typeof window !== 'undefined') {
-  const schedule = window.requestIdleCallback || ((fn) => setTimeout(fn, 0))
-  schedule(() => prefetchRouteModules())
+  const schedulePrefetch = () => {
+    // 省流量模式下不主动预取次级页面代码块
+    if (navigator.connection?.saveData) return
+    const schedule = window.requestIdleCallback || ((fn) => setTimeout(fn, 1500))
+    schedule(() => prefetchRouteModules(), { timeout: 4000 })
+  }
+  if (document.readyState === 'complete') {
+    schedulePrefetch()
+  } else {
+    window.addEventListener('load', schedulePrefetch, { once: true })
+  }
 }

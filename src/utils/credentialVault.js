@@ -1,4 +1,5 @@
-import CryptoJS from 'crypto-js'
+import AES from 'crypto-js/aes'
+import Utf8 from 'crypto-js/enc-utf8'
 
 const CREDENTIAL_VERSION = 2
 const LEGACY_CREDENTIAL_SECRET = 'nikke-cdk-login-credential-v1'
@@ -46,7 +47,7 @@ export function createLoginCredentialVault(email, password) {
     emailHint: maskCredentialEmail(payload.email),
     savedAt: payload.savedAt,
     protection: 'local-random-key-v2',
-    cipherText: CryptoJS.AES.encrypt(JSON.stringify(payload), getCredentialSecret()).toString(),
+    cipherText: AES.encrypt(JSON.stringify(payload), getCredentialSecret()).toString(),
   }
 }
 
@@ -63,8 +64,8 @@ export function readLoginCredentialVault(vault) {
     let parsed = null
     for (const secret of secrets) {
       try {
-        const bytes = CryptoJS.AES.decrypt(vault.cipherText, secret)
-        const decrypted = bytes.toString(CryptoJS.enc.Utf8)
+        const bytes = AES.decrypt(vault.cipherText, secret)
+        const decrypted = bytes.toString(Utf8)
         if (decrypted) {
           parsed = JSON.parse(decrypted)
           break

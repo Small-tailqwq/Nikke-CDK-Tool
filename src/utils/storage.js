@@ -1,4 +1,5 @@
-import CryptoJS from 'crypto-js'
+import AES from 'crypto-js/aes'
+import Utf8 from 'crypto-js/enc-utf8'
 
 // 存储键名
 const STORAGE_KEYS = {
@@ -31,7 +32,7 @@ const getStorageSecret = () => {
 // 加密存储
 const encrypt = (data) => {
   try {
-    return CryptoJS.AES.encrypt(JSON.stringify(data), getStorageSecret()).toString()
+    return AES.encrypt(JSON.stringify(data), getStorageSecret()).toString()
   } catch {
     return ''
   }
@@ -43,8 +44,8 @@ const decrypt = (data) => {
     const secrets = [getStorageSecret(), LEGACY_SECRET_KEY]
     for (const secret of secrets) {
       try {
-        const bytes = CryptoJS.AES.decrypt(data, secret)
-        const decrypted = bytes.toString(CryptoJS.enc.Utf8)
+        const bytes = AES.decrypt(data, secret)
+        const decrypted = bytes.toString(Utf8)
         if (decrypted) return JSON.parse(decrypted)
       } catch {
         // 继续尝试旧密钥

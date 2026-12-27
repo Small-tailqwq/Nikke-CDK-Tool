@@ -103,6 +103,7 @@ const rotationY = ref(0)
 const viewerRef = ref<HTMLElement | null>(null)
 useModalFocus(computed(() => props.modelValue), viewerRef)
 let savedOverflow = ''
+let isScrollLocked = false
 let dragStartX = 0
 let dragStartRotation = 0
 let pendingClientX = 0
@@ -223,12 +224,13 @@ function onKeydown(e: KeyboardEvent) {
 function lockScroll(lock: boolean) {
   if (typeof document === 'undefined') return
   if (lock) {
-    if (document.body.style.overflow !== 'hidden') {
-      savedOverflow = document.body.style.overflow
-    }
+    if (isScrollLocked) return
+    savedOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
-  } else {
+    isScrollLocked = true
+  } else if (isScrollLocked) {
     document.body.style.overflow = savedOverflow
+    isScrollLocked = false
   }
 }
 
