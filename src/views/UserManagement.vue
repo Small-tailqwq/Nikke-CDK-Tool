@@ -383,7 +383,13 @@ import { useExchangeStore } from '../stores/exchange'
 import BlaBlaStatusMenu from '../components/BlaBlaStatusMenu.vue'
 import UserDialog from '../components/UserDialog.vue'
 import { showCustomMessage, ProgressMessage } from '../utils/customMessage'
-import { renewGlobalCookie, autoRenewUserCookie, refreshCookieByCredential } from '../utils/api'
+import {
+  renewGlobalCookie,
+  autoRenewUserCookie,
+  refreshCookieByCredential,
+  validateGlobalCookie,
+} from '../utils/api'
+import { parseAndStandardizeCookie } from '../utils/cookieUtils.js'
 import { getCookieExpireDays as calculateCookieExpireDays } from '../utils/dateUtils'
 import { getTencentCaptcha } from '../utils/tencentCaptcha'
 import {
@@ -742,26 +748,41 @@ const refreshUserTokenByCredential = async (user, options = {}) => {
     }
   }
 
-  const cleanCookie = credentialResult.cookie.replace(/;\s*expires=[^;]+/gi, '')
+  const parseResult = parseAndStandardizeCookie(credentialResult.cookie)
+  if (!parseResult.isValid) {
+    return {
+      success: false,
+      message: parseResult.error || '获取到的Cookie格式不完整',
+    }
+  }
+  const cleanCookie = parseResult.standardCookie
+  const authCheck = await validateGlobalCookie(cleanCookie, { includePlayerInfo: true })
+  if (!authCheck.success) {
+    return {
+      success: false,
+      code: authCheck.code,
+      message: `获取到的Token未通过游戏强鉴权：${authCheck.message || '游戏未登录或Cookie已过期'}`,
+    }
+  }
+
   const expireDays = 30
   const newExpireDate = new Date(Date.now() + expireDays * 24 * 60 * 60 * 1000).toISOString()
 
-  await userStore.updateUser(user.id, {
-    cookie: cleanCookie,
-    cookieOriginal: cleanCookie,
-    cookieExpireDays: expireDays,
-    cookieActualExpireDate: newExpireDate,
-    needsCookieUpdate: false,
-    needsApiValidation: false,
-    userName: credentialResult.userName || user.userName,
-    uid: credentialResult.uid || user.uid,
-  })
-  await userStore.updateUser(user.id, {
-    cookieExpireDays: expireDays,
-    cookieActualExpireDate: newExpireDate,
-    needsCookieUpdate: false,
-    needsApiValidation: false,
-  })
+  await userStore.updateUser(
+    user.id,
+    {
+      cookie: cleanCookie,
+      cookieOriginal: cleanCookie,
+      cookieExpireDays: expireDays,
+      cookieActualExpireDate: newExpireDate,
+      needsCookieUpdate: false,
+      needsApiValidation: false,
+      userName: credentialResult.userName || user.userName,
+      uid: credentialResult.uid || user.uid,
+      ...(authCheck.playerInfo ? { playerInfo: authCheck.playerInfo } : {}),
+    },
+    { cookieVerified: true }
+  )
 
   if (showMessage) {
     showCustomMessage(`用户 ${user.name} Token刷新成功！新的有效期：${expireDays}天`, 'success')
@@ -833,6 +854,17 @@ const handleRenewUserCookie = async (user) => {
       // 确保Cookie中没有expires字段（过期时间信息在角色信息卡片中显示）
       const cookieWithoutExpires = result.data.newCookie.replace(/;\s*expires=[^;]+/i, '')
 
+      const authCheck = await validateGlobalCookie(cookieWithoutExpires, {
+        includePlayerInfo: false,
+      })
+      if (!authCheck.success) {
+        showCustomMessage(
+          `用户 ${user.name} 续期后的Cookie未通过游戏强鉴权：${authCheck.message || '游戏未登录或Cookie已过期'}`,
+          'error'
+        )
+        return
+      }
+
       // 更新用户数据
       const updateData = {
         cookie: cookieWithoutExpires, // 纯Cookie，不包含expires字段
@@ -843,7 +875,7 @@ const handleRenewUserCookie = async (user) => {
         needsApiValidation: false, // 🔧 清除验证标志
       }
 
-      await userStore.updateUser(user.id, updateData)
+      await userStore.updateUser(user.id, updateData, { cookieVerified: true })
 
       showCustomMessage(
         `用户 ${user.name} Cookie续期成功！新的有效期：${result.data.expireDays}天\n📊 获取了${result.data.totalCookies}个Cookie\n🎮 游戏令牌已更新`,
@@ -961,6 +993,19 @@ const handleBatchRenewCookies = async () => {
             // 确保Cookie中没有expires字段（过期时间信息在角色信息卡片中显示）
             const cookieWithoutExpires = result.data.newCookie.replace(/;\s*expires=[^;]+/i, '')
 
+            const authCheck = await validateGlobalCookie(cookieWithoutExpires, {
+              includePlayerInfo: false,
+            })
+            if (!authCheck.success) {
+              failCount++
+              results.push({
+                user: user.name,
+                success: false,
+                message: `续期后的Cookie未通过游戏强鉴权：${authCheck.message || '游戏未登录或Cookie已过期'}`,
+              })
+              continue
+            }
+
             // 更新用户数据
             const updateData = {
               cookie: cookieWithoutExpires, // 纯Cookie，不包含expires字段
@@ -971,7 +1016,7 @@ const handleBatchRenewCookies = async () => {
               needsApiValidation: false, // 🔧 清除验证标志
             }
 
-            await userStore.updateUser(user.id, updateData)
+            await userStore.updateUser(user.id, updateData, { cookieVerified: true })
 
             results.push({
               user: user.name,

@@ -5,10 +5,11 @@ import { createLogger } from '../utils/logger'
 
 import {
   shouldRenewCookie,
-  getGlobalUserCompleteInfo,
+  validateGlobalCookie,
   refreshCookieByCredential,
   isTransientError,
 } from '../utils/api'
+import { parseAndStandardizeCookie } from '../utils/cookieUtils.js'
 import { showCustomMessage } from '../utils/customMessage'
 import { getLoginCredential } from '../utils/credentialVault'
 import { getCookieExpireDays } from '../utils/dateUtils'
@@ -42,21 +43,24 @@ const syncUserCookieExpiry = (user) => {
 
 // 带重试的Cookie检测：上游临时错误（如1300015 system error）时自动重试，
 // 明确失效（token无效等）则立即返回，避免把临时故障误判为Cookie失效
-const detectCookieWithRetry = async (cookie, { retries = 2, interval = 3000 } = {}) => {
+const detectCookieWithRetry = async (
+  cookie,
+  { retries = 2, interval = 3000, includePlayerInfo = false } = {}
+) => {
   let lastResult = null
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (attempt > 0) {
       await new Promise((resolve) => setTimeout(resolve, interval))
     }
     try {
-      lastResult = await getGlobalUserCompleteInfo(cookie)
+      lastResult = await validateGlobalCookie(cookie, { includePlayerInfo })
     } catch (error) {
-      lastResult = { success: false, message: error.message || '检测异常' }
+      lastResult = { success: false, authInvalid: false, message: error.message || '检测异常' }
     }
     if (lastResult.success) {
       return lastResult
     }
-    if (!isTransientError(lastResult.message)) {
+    if (lastResult.authInvalid || !isTransientError(lastResult.message)) {
       return lastResult
     }
     logger.debug(`Cookie检测遇到临时错误，第${attempt + 1}/${retries + 1}次重试: ${lastResult.message}`)
@@ -178,11 +182,15 @@ export const useUserStore = defineStore('user', () => {
   }
 
   // 更新用户
-  const updateUser = async (id, userData) => {
+  const updateUser = async (id, userData, options = {}) => {
     logger.startOperation('更新用户', { userId: id, updateFields: Object.keys(userData) })
     try {
       const index = users.value.findIndex((u) => u.id === id)
       if (index !== -1) {
+        const cookieChanged = Boolean(
+          userData.cookie && userData.cookie !== users.value[index].cookie
+        )
+        const cookieVerified = Boolean(options.cookieVerified)
         const updatedUser = {
           ...users.value[index],
           ...userData,
@@ -190,11 +198,39 @@ export const useUserStore = defineStore('user', () => {
           createTime: users.value[index].createTime,
         }
 
-        // 🔧 修复：如果更新了Cookie，重新检测Cookie状态
-        if (userData.cookie && userData.cookie !== users.value[index].cookie) {
+        if (cookieVerified) {
+          // 调用方已完成强鉴权校验：取消旧后台检测任务，避免旧结果回写覆盖最新状态
+          if (cookieDetectionMap.has(id)) {
+            logger.debug(`取消用户 ${updatedUser.name} 之前的Cookie检测任务`)
+            const previousDetection = cookieDetectionMap.get(id)
+            if (previousDetection.cancel) {
+              previousDetection.cancel()
+            }
+            cookieDetectionMap.delete(id)
+          }
+
+          if (updatedUser.cookieExpireDays >= 0) {
+            cookieWarnings.value = cookieWarnings.value.filter((w) => w.userId !== id)
+            if (dailyCheckStatus.value.dismissedWarnings.includes(id)) {
+              dailyCheckStatus.value.dismissedWarnings =
+                dailyCheckStatus.value.dismissedWarnings.filter((uid) => uid !== id)
+            }
+            if (!dailyCheckStatus.value.checkedUserIds.includes(id)) {
+              dailyCheckStatus.value.checkedUserIds.push(id)
+            }
+            saveDailyCheckStatus()
+          }
+        } else if (cookieChanged) {
+          // 未经强鉴权的兜底分支：保留候选期限并立即触发强鉴权异步检测
           logger.info(`用户 ${updatedUser.name} 的Cookie已更新，重新检测状态`)
 
-          // 重置Cookie状态，让系统重新检测
+          const candidateDays =
+            typeof userData.cookieExpireDays === 'number' && userData.cookieExpireDays > 0
+              ? userData.cookieExpireDays
+              : 30
+          const candidateExpireDate = userData.cookieActualExpireDate
+
+          // 重置Cookie状态，等待强鉴权结果确认后再写入有效期
           updatedUser.cookieExpireDays = undefined
           updatedUser.cookieActualExpireDate = undefined
           updatedUser.needsCookieUpdate = false
@@ -232,7 +268,9 @@ export const useUserStore = defineStore('user', () => {
               }
               cookieDetectionMap.set(id, detection)
 
-              const result = await detectCookieWithRetry(userData.cookie)
+              const result = await detectCookieWithRetry(userData.cookie, {
+                includePlayerInfo: true,
+              })
 
               // 检查是否被取消
               if (isCancelled) {
@@ -245,15 +283,19 @@ export const useUserStore = defineStore('user', () => {
                   userName: updatedUser.name,
                   status: '正常',
                 })
-                // 登录返回的 cookie 无法稳定给出真实上游有效期时，统一从当前时间起按 30 天倒计时。
-                const expireDays = 30
-                await updateUser(id, {
-                  cookieExpireDays: expireDays,
-                  cookieActualExpireDate: new Date(
-                    Date.now() + expireDays * 24 * 60 * 60 * 1000
-                  ).toISOString(),
-                })
-              } else if (isTransientError(result.message)) {
+                const nextExpireDate =
+                  candidateExpireDate ||
+                  new Date(Date.now() + candidateDays * 24 * 60 * 60 * 1000).toISOString()
+                await updateUser(
+                  id,
+                  {
+                    cookieExpireDays: candidateDays,
+                    cookieActualExpireDate: nextExpireDate,
+                    ...(result.playerInfo ? { playerInfo: result.playerInfo } : {}),
+                  },
+                  { cookieVerified: true }
+                )
+              } else if (!result.authInvalid && isTransientError(result.message)) {
                 // 上游临时错误（如1300015 system error）：不覆盖当前状态，避免误判
                 logger.warn(`用户 ${updatedUser.name} 的Cookie检测遇到临时错误，保持当前状态`, {
                   message: result.message,
@@ -262,11 +304,14 @@ export const useUserStore = defineStore('user', () => {
                 logger.warn(`用户 ${updatedUser.name} 的新Cookie仍然无效`, {
                   message: result.message,
                 })
-                // 保持失效状态
-                await updateUser(id, {
-                  cookieExpireDays: -1,
-                  cookieActualExpireDate: new Date().toISOString(),
-                })
+                await updateUser(
+                  id,
+                  {
+                    cookieExpireDays: -1,
+                    cookieActualExpireDate: new Date().toISOString(),
+                  },
+                  { cookieVerified: true }
+                )
               }
             } catch (error) {
               logger.operationError(`检测用户 ${updatedUser.name} 新Cookie状态`, error)
@@ -453,7 +498,7 @@ export const useUserStore = defineStore('user', () => {
           console.log(`[CookieCheck] 正在检测用户 ${user.name} 的Cookie状态...`)
 
           // 调用API检测Cookie有效性（临时错误自动重试）
-          const result = await detectCookieWithRetry(user.cookie)
+          const result = await detectCookieWithRetry(user.cookie, { includePlayerInfo: true })
 
           // 标记为已检测
           dailyCheckStatus.value.checkedUserIds.push(user.id)
@@ -477,10 +522,14 @@ export const useUserStore = defineStore('user', () => {
             })
 
             // 更新用户状态为异常
-            await updateUser(user.id, {
-              cookieExpireDays: -1,
-              cookieActualExpireDate: new Date().toISOString(),
-            })
+            await updateUser(
+              user.id,
+              {
+                cookieExpireDays: -1,
+                cookieActualExpireDate: new Date().toISOString(),
+              },
+              { cookieVerified: true }
+            )
 
             console.log(`[CookieCheck] 用户 ${user.name} Cookie已失效`)
           } else {
@@ -489,14 +538,18 @@ export const useUserStore = defineStore('user', () => {
             // 如果之前被误判为异常，检测成功则恢复状态
             if (user.cookieExpireDays < 0) {
               const expireDays = 30
-              await updateUser(user.id, {
-                cookieExpireDays: expireDays,
-                cookieActualExpireDate: new Date(
-                  Date.now() + expireDays * 24 * 60 * 60 * 1000
-                ).toISOString(),
-                needsCookieUpdate: false,
-                needsApiValidation: false,
-              })
+              await updateUser(
+                user.id,
+                {
+                  cookieExpireDays: expireDays,
+                  cookieActualExpireDate: new Date(
+                    Date.now() + expireDays * 24 * 60 * 60 * 1000
+                  ).toISOString(),
+                  needsCookieUpdate: false,
+                  needsApiValidation: false,
+                },
+                { cookieVerified: true }
+              )
               console.log(`[CookieCheck] 用户 ${user.name} 的Cookie状态已恢复`)
 
               // 从已关闭警告中移除，允许下次正常检测
@@ -510,9 +563,13 @@ export const useUserStore = defineStore('user', () => {
 
             // 如果检测成功，可以更新角色信息（可选）
             if (result.playerInfo) {
-              await updateUser(user.id, {
-                playerInfo: result.playerInfo,
-              })
+              await updateUser(
+                user.id,
+                {
+                  playerInfo: result.playerInfo,
+                },
+                { cookieVerified: true }
+              )
             }
           }
         } catch (error) {
@@ -536,10 +593,14 @@ export const useUserStore = defineStore('user', () => {
             })
 
             // 更新用户状态为异常
-            await updateUser(user.id, {
-              cookieExpireDays: -1,
-              cookieActualExpireDate: new Date().toISOString(),
-            })
+            await updateUser(
+              user.id,
+              {
+                cookieExpireDays: -1,
+                cookieActualExpireDate: new Date().toISOString(),
+              },
+              { cookieVerified: true }
+            )
           }
         }
       }
@@ -625,19 +686,42 @@ export const useUserStore = defineStore('user', () => {
       }
     }
 
-    const cleanCookie = result.cookie.replace(/;\s*expires=[^;]+/gi, '')
+    const parseResult = parseAndStandardizeCookie(result.cookie)
+    if (!parseResult.isValid) {
+      return {
+        success: false,
+        message: parseResult.error || '登录返回的Cookie格式不完整',
+      }
+    }
+    const cleanCookie = parseResult.standardCookie
+    const authCheck = await detectCookieWithRetry(cleanCookie, {
+      retries: 1,
+      interval: 1500,
+      includePlayerInfo: true,
+    })
+    if (!authCheck.success) {
+      return {
+        success: false,
+        message: `获取到的Token未通过游戏强鉴权：${authCheck.message || '游戏未登录或Cookie已过期'}`,
+      }
+    }
     const expireDays = 30
     const expireAt = new Date(Date.now() + expireDays * 24 * 60 * 60 * 1000).toISOString()
 
-    await updateUser(user.id, {
-      cookie: cleanCookie,
-      cookieOriginal: cleanCookie,
-      cookieExpireDays: expireDays,
-      cookieActualExpireDate: expireAt,
-      needsCookieUpdate: false,
-      needsApiValidation: false,
-      uid: result.uid || user.uid,
-    })
+    await updateUser(
+      user.id,
+      {
+        cookie: cleanCookie,
+        cookieOriginal: cleanCookie,
+        cookieExpireDays: expireDays,
+        cookieActualExpireDate: expireAt,
+        needsCookieUpdate: false,
+        needsApiValidation: false,
+        uid: result.uid || user.uid,
+        ...(authCheck.playerInfo ? { playerInfo: authCheck.playerInfo } : {}),
+      },
+      { cookieVerified: true }
+    )
 
     return {
       success: true,

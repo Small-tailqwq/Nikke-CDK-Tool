@@ -91,7 +91,8 @@
 import { onMounted, ref, computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from '../stores/user'
-import { getGlobalUserCompleteInfo } from '../utils/api'
+import { getGlobalUserCompleteInfo, validateGlobalCookie } from '../utils/api'
+import { parseAndStandardizeCookie } from '../utils/cookieUtils.js'
 import { ElMessage } from 'element-plus'
 
 const router = useRouter()
@@ -394,20 +395,52 @@ async function applyToUser() {
       ElMessage.warning('未获取到有效 Cookie')
       return
     }
+    const parseResult = parseAndStandardizeCookie(standardCookie.value)
+    if (!parseResult.isValid) {
+      ElMessage.error(parseResult.error || 'Cookie格式不完整，无法保存')
+      return
+    }
+
     saving.value = true
+    const authCheck = await validateGlobalCookie(parseResult.standardCookie, {
+      includePlayerInfo: !playerInfo.value,
+    })
+    if (!authCheck.success) {
+      ElMessage.error(
+        `Cookie未通过游戏强鉴权，无法保存：${authCheck.message || '游戏未登录或Cookie已过期'}`
+      )
+      return
+    }
+    if (authCheck.playerInfo && !playerInfo.value) {
+      playerInfo.value = authCheck.playerInfo
+      if (!remark.value) remark.value = authCheck.playerInfo.role_name || derived.value.user_name || ''
+    }
+
     const user = existingUser.value
     if (user) {
-      await userStore.updateUser(user.id, {
-        cookie: standardCookie.value,
-        cookieOriginal: standardCookie.value,
-        server: user.server,
-        uid: user.uid || derived.value.uid,
-        userName: user.userName || derived.value.user_name,
-        playerInfo: playerInfo.value || user.playerInfo,
-      })
+      const expireDays = 30
+      await userStore.updateUser(
+        user.id,
+        {
+          cookie: parseResult.standardCookie,
+          cookieOriginal: parseResult.standardCookie,
+          cookieExpireDays: expireDays,
+          cookieActualExpireDate: new Date(
+            Date.now() + expireDays * 24 * 60 * 60 * 1000
+          ).toISOString(),
+          needsCookieUpdate: false,
+          needsApiValidation: false,
+          server: user.server,
+          uid: user.uid || derived.value.uid,
+          userName: user.userName || derived.value.user_name,
+          playerInfo: playerInfo.value || user.playerInfo,
+        },
+        { cookieVerified: true }
+      )
       ElMessage.success('已更新此用户的 Cookie')
       router.replace({ path: '/user' })
     } else {
+      standardCookie.value = parseResult.standardCookie
       creatingNew.value = true
     }
   } catch (e) {
@@ -424,7 +457,26 @@ async function confirmCreate() {
       ElMessage.warning('未获取到有效 Cookie')
       return
     }
+    const parseResult = parseAndStandardizeCookie(standardCookie.value)
+    if (!parseResult.isValid) {
+      ElMessage.error(parseResult.error || 'Cookie格式不完整，无法保存')
+      return
+    }
+
     saving.value = true
+    const authCheck = await validateGlobalCookie(parseResult.standardCookie, {
+      includePlayerInfo: !playerInfo.value,
+    })
+    if (!authCheck.success) {
+      ElMessage.error(
+        `Cookie未通过游戏强鉴权，无法保存：${authCheck.message || '游戏未登录或Cookie已过期'}`
+      )
+      return
+    }
+    if (authCheck.playerInfo && !playerInfo.value) {
+      playerInfo.value = authCheck.playerInfo
+    }
+
     const name = remark.value || playerInfo.value?.role_name || derived.value.user_name || '新用户'
     await userStore.addUser({
       name,
@@ -432,8 +484,8 @@ async function confirmCreate() {
       serverName: server.value === 'tw' ? '港澳台服' : '国际服',
       uid: derived.value.uid || '',
       userName: derived.value.user_name || '',
-      cookie: standardCookie.value,
-      cookieOriginal: standardCookie.value,
+      cookie: parseResult.standardCookie,
+      cookieOriginal: parseResult.standardCookie,
       playerInfo: playerInfo.value || undefined,
       cookieExpireDays: 30,
       cookieActualExpireDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),

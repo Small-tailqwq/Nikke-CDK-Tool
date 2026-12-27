@@ -2,6 +2,7 @@ import axios from 'axios'
 import { showCustomMessage } from './customMessage'
 import { generateHistoryServerInfo } from './serverUtils'
 import { getCookieExpireDays } from './dateUtils'
+import { isTransientCookieCheckError, validateGlobalCookieWithDeps } from './cookieUtils.js'
 
 const AUTH_DEBUG = import.meta.env.VITE_AUTH_DEBUG === 'true'
 
@@ -649,6 +650,28 @@ export const getGlobalUserCompleteInfo = async (cookie) => {
   }
 }
 
+// 🌍 使用游戏侧强鉴权接口探测国际服/港澳台服 Cookie 是否真实在线
+export const verifyGlobalGameProxyAuth = async (cookie) => {
+  const response = await api.post('/global/history', {
+    cookie,
+    page_num: 1,
+    page_size: 1,
+  })
+  return response.data
+}
+
+// 🌍 强鉴权校验国际服 Cookie：必须通过 /global/history 游戏侧鉴权，角色信息仅用于补充展示
+export const validateGlobalCookie = async (cookie, options = {}) => {
+  return validateGlobalCookieWithDeps(
+    cookie,
+    {
+      requestGameHistory: verifyGlobalGameProxyAuth,
+      fetchCompletePlayerInfo: getGlobalUserCompleteInfo,
+    },
+    options
+  )
+}
+
 /**
  * Cookie自动续期功能
  * 通过官网登录接口实现Cookie续期，延长30天有效期
@@ -864,17 +887,7 @@ export const shouldRenewCookie = (expireDays, threshold = 7) => {
  * @param {string} message - 检测失败信息
  * @returns {boolean} 是否为临时错误
  */
-export const isTransientError = (message) => {
-  if (!message || typeof message !== 'string') return true
-  const text = message.toLowerCase()
-  return (
-    /system error/i.test(text) ||
-    /network|failed to fetch|fetch failed|timeout|aborted|econn|socket|eai_again/i.test(text) ||
-    /网络错误|暂时|临时|稍后重试|超时|连接失败/i.test(text) ||
-    /http 5\d\d/i.test(text) ||
-    /^5\d\d$/.test(text.trim())
-  )
-}
+export const isTransientError = (message) => isTransientCookieCheckError(message)
 
 /**
  * 自动续期检查和执行

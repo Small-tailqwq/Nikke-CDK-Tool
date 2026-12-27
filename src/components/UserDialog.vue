@@ -386,7 +386,18 @@ import {
 } from '@element-plus/icons-vue'
 import { useUserStore } from '../stores/user'
 import { useExchangeStore } from '../stores/exchange'
-import { parseGameUrlCN, getGlobalUserCompleteInfo, refreshCookieByCredential } from '../utils/api'
+import {
+  parseGameUrlCN,
+  getGlobalUserCompleteInfo,
+  validateGlobalCookie,
+  refreshCookieByCredential,
+} from '../utils/api'
+import {
+  parseAndStandardizeCookie,
+  createInitialEditCookieState,
+  isCookieUnchangedInEdit,
+  resolveCookieSavePlan,
+} from '../utils/cookieUtils.js'
 import { showCustomMessage } from '../utils/customMessage'
 import { formatCookieExpireTime, getCookieExpireTagType } from '../utils/dateUtils'
 import { getTencentCaptcha } from '../utils/tencentCaptcha'
@@ -450,29 +461,47 @@ const globalInfoLoading = ref(false)
 
 // Cookie过期时间计算
 const cookieExpireDate = computed(() => {
-  if (form.server === 'cn') return null
-
-  // 如果是编辑模式，从用户数据中获取
-  if (props.isEdit && props.userId) {
-    const userData = userStore.getUserById(props.userId)
-    if (userData?.cookieActualExpireDate) {
-      return userData.cookieActualExpireDate
-    }
-  }
-
-  // 如果是新增模式，从Cookie解析结果中获取
-  if (parsedCookieInfo.value?.expireDate) {
-    return parsedCookieInfo.value.expireDate
-  }
-
-  return null
+  if (form.server === 'cn' || form.cookieExpireDays < 0) return null
+  return form.cookieActualExpireDate || null
 })
 
-// 存储Cookie解析结果
-const parsedCookieInfo = ref(null)
+// 编辑前 Cookie 快照与当前 form.cookie 绑定的强鉴权状态
+const initialEditCookieState = ref(null)
+const cookieValidationState = reactive({
+  targetCookie: '',
+  status: 'idle', // idle | unchanged | pending | valid | invalid | transient_error
+  message: '',
+  code: null,
+})
 
-// Cookie续期功能
-const isRenewing = ref(false) // 标记是否正在续期，避免重复解析
+// 局部控制标志（替代挂在 window 上的全局变量）
+let isInitializingDialog = false
+let isProgrammaticExpiryUpdate = false
+let globalCookieParseTimer = null
+let activeValidationSeq = 0
+
+const setFormCookieExpiry = (days, expireDate) => {
+  isProgrammaticExpiryUpdate = true
+  form.cookieExpireDays = days
+  form.cookieActualExpireDate = expireDate
+  nextTick(() => {
+    isProgrammaticExpiryUpdate = false
+  })
+}
+
+const resetCookieValidationState = () => {
+  cookieValidationState.targetCookie = ''
+  cookieValidationState.status = 'idle'
+  cookieValidationState.message = ''
+  cookieValidationState.code = null
+}
+
+const clearGlobalCookieParseTimer = () => {
+  if (globalCookieParseTimer) {
+    clearTimeout(globalCookieParseTimer)
+    globalCookieParseTimer = null
+  }
+}
 
 // 新增：标记用户是否手动修改了过期天数
 const manualExpireDaysEdit = ref(false)
@@ -498,7 +527,7 @@ const form = reactive({
   name: '',
   server: 'global',
   cookie: '',
-  cookieExpireDays: 30,
+  cookieExpireDays: 0,
   cookieActualExpireDate: null,
   uid: '',
   gameUrl: '',
@@ -510,208 +539,6 @@ const form = reactive({
 
 // 临时存储编辑模式的数据
 const editFormData = ref(null)
-
-// 解析Cookie过期时间并生成标准Cookie
-const parseAndStandardizeCookie = (cookieInput) => {
-  if (!cookieInput || !cookieInput.trim()) {
-    return {
-      standardCookie: '',
-      originalCookie: '',
-      expireDays: 0,
-      expireDate: null,
-      isValid: false,
-      error: 'Cookie输入为空',
-    }
-  }
-
-  const originalCookie = cookieInput.trim()
-
-  try {
-    // 检查是否为Application面板格式
-    const isApplicationFormat = originalCookie.includes('\t')
-
-    if (isApplicationFormat) {
-      return parseApplicationCookie(originalCookie)
-    } else {
-      return parseStandardCookie(originalCookie)
-    }
-  } catch (error) {
-    console.error('Cookie解析失败:', error)
-    return {
-      standardCookie: '',
-      originalCookie,
-      expireDays: -1,
-      expireDate: null,
-      isValid: false,
-      error: `Cookie解析失败: ${error.message}`,
-    }
-  }
-}
-
-// 解析Application面板格式Cookie
-const parseApplicationCookie = (cookieStr) => {
-  const cookieLines = cookieStr.split('\n').filter((line) => line.trim())
-  const cookiePairs = []
-  let gameTokenExpireDate = null
-
-  // 定义游戏相关的关键Cookie名称
-  const gameCookieNames = [
-    'game_token',
-    'game_uid',
-    'game_openid',
-    'game_gameid',
-    'game_channelid',
-    'game_user_name',
-    'game_adult_status',
-    'game_login_game',
-  ]
-
-  const foundCookies = {}
-
-  // 解析每一行Cookie
-  for (const line of cookieLines) {
-    const parts = line.split('\t')
-    if (parts.length < 5) continue
-
-    const cookieName = parts[0]?.trim()
-    const cookieValue = parts[1]?.trim()
-    const expireDateStr = parts[4]?.trim()
-
-    // 只处理游戏相关的Cookie
-    const isGameCookie = gameCookieNames.includes(cookieName)
-
-    if (isGameCookie && cookieValue) {
-      foundCookies[cookieName] = cookieValue
-      cookiePairs.push(`${cookieName}=${cookieValue}`)
-
-      // 特别关注game_token的过期时间
-      if (cookieName === 'game_token' && expireDateStr && expireDateStr !== 'Session') {
-        try {
-          const expireDate = new Date(expireDateStr)
-          if (!isNaN(expireDate.getTime()) && expireDate > new Date()) {
-            gameTokenExpireDate = expireDate
-          }
-        } catch (e) {
-          console.warn(`解析${cookieName}过期时间失败:`, expireDateStr, e)
-        }
-      }
-    }
-  }
-
-  // 验证必需的Cookie字段
-  const requiredFields = [
-    'game_token',
-    'game_gameid',
-    'game_openid',
-    'game_uid',
-    'game_channelid',
-    'game_user_name',
-  ]
-  const missingFields = requiredFields.filter((field) => !foundCookies[field])
-
-  if (missingFields.length > 0) {
-    return {
-      standardCookie: '',
-      originalCookie: cookieStr,
-      expireDays: -1,
-      expireDate: null,
-      isValid: false,
-      error: `缺少必需的Cookie字段: ${missingFields.join(', ')}`,
-    }
-  }
-
-  // 生成标准Cookie
-  let standardCookie = cookiePairs.join('; ')
-
-  // 计算过期时间
-  let expireDays = 30 // 默认30天
-  let expireDate
-
-  if (gameTokenExpireDate) {
-    const now = new Date()
-    const diffTime = gameTokenExpireDate.getTime() - now.getTime()
-    expireDays = Math.max(1, Math.ceil(diffTime / (1000 * 60 * 60 * 24)))
-    expireDate = gameTokenExpireDate
-
-    // 不再在Cookie中添加expires字段，过期时间信息将在角色信息卡片中显示
-  } else {
-    // 无法解析到过期时间，先设置为30天，但标记需要API验证
-    expireDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-    // 不再在Cookie中添加expires字段，过期时间信息将在角色信息卡片中显示
-
-    console.warn('无法从Application Cookie中解析到game_token过期时间，设置为30天后')
-    console.warn('⚠️ Cookie过期时间未知，需要通过API验证实际有效性')
-  }
-
-  return {
-    standardCookie,
-    originalCookie: cookieStr,
-    expireDays: Math.min(expireDays, 30), // 限制最大30天
-    expireDate: expireDate?.toISOString(),
-    isValid: true,
-    error: null,
-  }
-}
-
-// 解析标准格式Cookie
-const parseStandardCookie = (cookieStr) => {
-  // 检查是否包含游戏相关的cookie
-  const requiredFields = [
-    'game_token',
-    'game_uid',
-    'game_openid',
-    'game_gameid',
-    'game_channelid',
-    'game_user_name',
-  ]
-  const missingFields = requiredFields.filter((field) => !cookieStr.includes(field))
-
-  if (missingFields.length > 0) {
-    return {
-      standardCookie: '',
-      originalCookie: cookieStr,
-      expireDays: -1,
-      expireDate: null,
-      isValid: false,
-      error: `缺少必需的Cookie字段: ${missingFields.join(', ')}`,
-    }
-  }
-
-  let expireDate = null
-  let expireDays = 30
-
-  // 🔧 注意：expires字段仅用于显示，不用于系统判断
-  // 系统判断Cookie过期时间完全依赖cookieActualExpireDate字段
-  // 这里不再尝试解析expires字段中的时间
-  const expiresMatch = cookieStr.match(/expires=([^;]+)/i)
-  // expires字段存在但不解析，仅用于显示目的
-
-  // 如果没有expires或解析失败，添加默认expires
-  let standardCookie = cookieStr
-  if (!expireDate) {
-    expireDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-    expireDays = 30
-
-    // 移除现有的expires字段（如果有的话）
-    if (expiresMatch) {
-      standardCookie = standardCookie.replace(/;\s*expires=[^;]+/i, '')
-    }
-    // 不再在Cookie中添加expires字段，过期时间信息将在角色信息卡片中显示
-  } else {
-    // 如果解析成功，移除现有的expires字段
-    standardCookie = standardCookie.replace(/;\s*expires=[^;]+/i, '')
-    // 不再在Cookie中添加expires字段，过期时间信息将在角色信息卡片中显示
-  }
-
-  return {
-    standardCookie,
-    originalCookie: cookieStr,
-    expireDays: Math.min(expireDays, 30),
-    expireDate: expireDate?.toISOString(),
-    isValid: true,
-    error: null,
-  }
-}
 
 // 检测Cookie中的服务器类型
 const detectServerFromCookie = async (cookieStr) => {
@@ -831,22 +658,17 @@ const applyDetectedServer = () => {
 const migrateOldCookieData = (userData) => {
   if (!userData.cookie) return userData
 
-  // 🔧 修复：更准确的新格式检查
-  // 检查是否已经是新格式（包含expires或者有有效的cookieExpireDays）
+  // 只要已有 expires、cookieActualExpireDate 或数值型 cookieExpireDays（包括 -1 与 0），均视为现代格式
   const hasExpires = userData.cookie.includes('expires=')
-  const hasValidExpireDays = userData.cookieExpireDays && userData.cookieExpireDays > 0
-  const hasActualExpireDate = userData.cookieActualExpireDate
+  const hasNumericExpireDays = typeof userData.cookieExpireDays === 'number'
+  const hasActualExpireDate = Boolean(userData.cookieActualExpireDate)
 
-  // 如果满足以下任一条件，认为是新格式：
-  // 1. Cookie包含expires=
-  // 2. 有有效的过期天数和过期日期
-  // 3. 已经标记为不需要更新
   if (
     hasExpires ||
-    (hasValidExpireDays && hasActualExpireDate) ||
+    hasNumericExpireDays ||
+    hasActualExpireDate ||
     userData.needsCookieUpdate === false
   ) {
-    // 清除可能残留的更新标志
     return {
       ...userData,
       needsCookieUpdate: false,
@@ -854,27 +676,16 @@ const migrateOldCookieData = (userData) => {
     }
   }
 
-  // 老版本数据，需要迁移
-  console.log('检测到老版本Cookie数据，开始迁移:', userData.name)
-
-  // 🔧 优化老版本Cookie处理：设置为需要验证状态，而不是直接标记为过期
-  const expireDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) // 临时设置30天
-  const expireStr = expireDate.toUTCString()
+  // 老版本数据，标记为需要验证状态，不伪造 +30 天过期时间
+  console.log('检测到老版本Cookie数据，标记为待验证:', userData.name)
 
   return {
     ...userData,
-    cookie: `${userData.cookie}; expires=${expireStr}`,
-    cookieExpireDays: -1, // 标记为需要验证状态
-    cookieActualExpireDate: expireDate.toISOString(),
-    needsCookieUpdate: true, // 标记需要更新Cookie
-    needsApiValidation: true, // 新增：标记需要API验证
+    cookieExpireDays: -1,
+    cookieActualExpireDate: null,
+    needsCookieUpdate: true,
+    needsApiValidation: true,
   }
-}
-
-// 替换原来的parseCookieExpireDate函数
-const parseCookieExpireDate = (cookieStr) => {
-  const result = parseAndStandardizeCookie(cookieStr)
-  return result.expireDays
 }
 
 // Cookie输入框提示文本
@@ -917,30 +728,12 @@ const rules = {
           return
         }
 
-        // 使用新的解析逻辑
+        // 使用新的解析逻辑（仅校验格式，不修改过期天数或触发验证状态）
         const parseResult = parseAndStandardizeCookie(value)
 
         if (!parseResult.isValid) {
           callback(new Error(parseResult.error))
           return
-        }
-
-        // 🔧 关键修复：只有在用户没有手动修改过期天数时才更新过期信息
-        if (!manualExpireDaysEdit.value) {
-          // 设置程序更新标志，避免监听器误判为用户手动修改
-          window.isUpdatingExpireDays = true
-          form.cookieExpireDays = parseResult.expireDays
-          form.cookieActualExpireDate = parseResult.expireDate
-          // 更新Cookie解析结果，用于过期时间显示
-          parsedCookieInfo.value = parseResult
-          nextTick(() => {
-            window.isUpdatingExpireDays = false
-          })
-        } else {
-          console.log(
-            '检测到用户手动修改过期天数，跳过自动更新，保持用户设置:',
-            form.cookieExpireDays
-          )
         }
 
         callback()
@@ -1005,6 +798,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateScreenSize)
+  clearGlobalCookieParseTimer()
   // 清理下拉菜单状态
   document.body.classList.remove('dropdown-open')
 })
@@ -1025,46 +819,15 @@ const cookieFormatInfo = computed(() => {
   }
 })
 
-// 监听Cookie值变化，自动更新过期时间
-watch(
-  () => form.cookie,
-  (newValue, oldValue) => {
-    if (form.server !== 'cn' && newValue) {
-      // 只有在Cookie内容真正发生变化时才重新解析
-      // 避免编辑模式下加载已有数据时触发不必要的解析
-      // 避免续期过程中的重复解析
-      if (newValue !== oldValue && oldValue !== undefined && !isRenewing.value) {
-        // 🔧 关键改进：当Cookie内容变化时，重置手动编辑标志，允许重新解析
-        if (manualExpireDaysEdit.value) {
-          console.log('检测到Cookie内容变化，重置手动编辑标志，将重新解析过期时间')
-          manualExpireDaysEdit.value = false
-        }
-
-        // 设置程序更新标志，避免监听器误判为用户手动修改
-        window.isUpdatingExpireDays = true
-        const parseResult = parseAndStandardizeCookie(newValue)
-        form.cookieExpireDays = parseResult.expireDays
-        form.cookieActualExpireDate = parseResult.expireDate
-        // 更新Cookie解析结果，用于过期时间显示
-        parsedCookieInfo.value = parseResult
-        nextTick(() => {
-          window.isUpdatingExpireDays = false
-        })
-      }
-    }
-  }
-)
-
 // 新增：监听用户手动修改过期天数
 watch(
   () => form.cookieExpireDays,
   (newValue, oldValue) => {
-    // 如果过期天数发生变化，且不是在续期过程中，也不是程序自动解析更新，标记为用户手动修改
     if (
       newValue !== oldValue &&
       oldValue !== undefined &&
-      !isRenewing.value &&
-      !window.isUpdatingExpireDays // 新增：程序更新标志
+      !isInitializingDialog &&
+      !isProgrammaticExpiryUpdate
     ) {
       manualExpireDaysEdit.value = true
       console.log('检测到用户手动修改过期天数:', newValue)
@@ -1078,13 +841,16 @@ watch(
   (val) => {
     dialogVisible.value = val
     showCookie.value = false // 重置Cookie显示状态
+    clearGlobalCookieParseTimer()
+    activeValidationSeq++
 
     if (val) {
+      isInitializingDialog = true
       if (props.isEdit && props.userId) {
         // 编辑模式：获取用户数据
         const userData = userStore.getUserById(props.userId)
         if (userData) {
-          // 🔧 兼容性处理：检查是否为老版本数据
+          // 兼容性处理：不篡改已有过期天数（含 -1/0）
           const migratedData = migrateOldCookieData(userData)
 
           // 保存编辑前的数据，用于取消时恢复
@@ -1111,18 +877,26 @@ watch(
           emailForm.email = savedCredential?.email || migratedData.loginEmail || ''
           emailForm.password = ''
 
-          // 如果是国际服或港澳台服，设置过期信息
+          // 如果是国际服或港澳台服，记录基准快照并原样恢复过期信息
           if (migratedData.server !== 'cn') {
-            form.cookieExpireDays = migratedData.cookieExpireDays || 0
-            form.cookieActualExpireDate = migratedData.cookieActualExpireDate || null
+            const initialState = createInitialEditCookieState(migratedData)
+            initialEditCookieState.value = initialState
+            setFormCookieExpiry(initialState.cookieExpireDays, initialState.cookieActualExpireDate)
 
-            // 如果是迁移后的数据，提示用户更新Cookie
+            cookieValidationState.targetCookie = initialState.standardCookie
+            cookieValidationState.status = initialState.cookieExpireDays < 0 ? 'invalid' : 'unchanged'
+            cookieValidationState.message =
+              initialState.cookieExpireDays < 0 ? 'Cookie当前处于失效状态' : ''
+            cookieValidationState.code = null
+
             if (migratedData.needsCookieUpdate) {
               console.warn('检测到老版本Cookie，建议用户更新Cookie信息')
             }
 
-            // 编辑模式下重置手动修改标志，允许用户修改
             manualExpireDaysEdit.value = false
+          } else {
+            initialEditCookieState.value = null
+            resetCookieValidationState()
           }
 
           // 如果是国服，需要解析游戏信息
@@ -1132,15 +906,24 @@ watch(
             })
           }
 
-          // 如果是国际服或港澳台服，需要加载角色信息
+          // 如果是国际服或港澳台服，仅加载角色展示信息（不刷新倒计时）
           if ((userData.server === 'global' || userData.server === 'tw') && userData.cookie) {
-            // 如果已有存储的角色信息，直接显示
             if (userData.playerInfo) {
               parsedGlobalInfo.value = userData.playerInfo
-            } else {
-              // 否则重新获取角色信息
-              nextTick(() => {
-                handleGlobalCookieParse()
+            } else if (migratedData.cookieExpireDays >= 0) {
+              const targetCookie = userData.cookie
+              nextTick(async () => {
+                try {
+                  globalInfoLoading.value = true
+                  const infoResult = await getGlobalUserCompleteInfo(targetCookie)
+                  if (infoResult.success && infoResult.data && form.cookie) {
+                    parsedGlobalInfo.value = infoResult.data
+                  }
+                } catch (error) {
+                  console.warn('补充加载角色展示信息失败:', error)
+                } finally {
+                  globalInfoLoading.value = false
+                }
               })
             }
           }
@@ -1151,6 +934,9 @@ watch(
         editFormData.value = null
         parsedGameInfo.value = null
       }
+      nextTick(() => {
+        isInitializingDialog = false
+      })
     } else {
       // 对话框关闭时，如果是编辑模式且没有保存，恢复原始数据
       if (props.isEdit && editFormData.value) {
@@ -1161,10 +947,13 @@ watch(
         }
       }
       // 清理临时数据
+      isInitializingDialog = false
       editFormData.value = null
+      initialEditCookieState.value = null
+      resetCookieValidationState()
       parsedGameInfo.value = null
       parsedGlobalInfo.value = null
-      manualExpireDaysEdit.value = false // 重置手动修改标志
+      manualExpireDaysEdit.value = false
     }
   }
 )
@@ -1194,6 +983,10 @@ const resetForm = () => {
     loginCredentialVault: null,
     blaEnabled: false,
   })
+  setFormCookieExpiry(0, null)
+  initialEditCookieState.value = null
+  resetCookieValidationState()
+  clearGlobalCookieParseTimer()
   // 重置手动修改标志
   manualExpireDaysEdit.value = false
 }
@@ -1210,6 +1003,8 @@ const clearSavedCredential = () => {
 
 // 处理关闭
 const handleClose = () => {
+  clearGlobalCookieParseTimer()
+  activeValidationSeq++
   dialogVisible.value = false
 
   // 重置服务器检测状态
@@ -1360,19 +1155,29 @@ const handleEmailLogin = async () => {
       }
 
       await nextTick()
+      let verified = false
       if (form.cookie) {
-        await handleGlobalCookieParse()
+        verified = await handleGlobalCookieParse()
       }
 
-      emailLoginStatus.value = 'Token获取成功！Cookie已自动填充'
-      showCustomMessage('Token获取成功，Cookie已自动填充到表单', 'success')
-      setTimeout(() => {
-        showEmailLogin.value = false
-        emailForm.email = ''
-        emailForm.password = ''
-        emailForm.saveCredential = false
-        emailLoginStatus.value = ''
-      }, 1500)
+      if (verified) {
+        emailLoginStatus.value = 'Token获取成功！已通过游戏强鉴权'
+        showCustomMessage('Token获取成功，Cookie已通过强鉴权并填充到表单', 'success')
+        setTimeout(() => {
+          showEmailLogin.value = false
+          emailForm.email = ''
+          emailForm.password = ''
+          emailForm.saveCredential = false
+          emailLoginStatus.value = ''
+        }, 1500)
+      } else {
+        emailLoginStatus.value = '已填充Cookie，但未通过游戏强鉴权，请检查提示'
+        showCustomMessage(
+          `Cookie已填充，但游戏强鉴权未通过：${cookieValidationState.message || '游戏未登录或Cookie已过期'}`,
+          'warning',
+          0
+        )
+      }
     } else {
       emailLoginStatus.value = ''
       showCustomMessage(translateLoginError(loginResult.message || '获取Token失败'), 'error', 0)
@@ -1451,134 +1256,222 @@ const handleGameUrlParse = async () => {
 // 监听游戏URL变化
 watch(() => form.gameUrl, handleGameUrlParse)
 
-// 处理国际服Cookie解析，获取角色信息
-const handleGlobalCookieParse = async () => {
+// 处理国际服Cookie强鉴权校验与角色信息补充
+const handleGlobalCookieParse = async ({ manual = false } = {}) => {
   if (!form.cookie || form.server === 'cn') {
     parsedGlobalInfo.value = null
-    return
+    return false
   }
 
-  // 只有国际服和港澳台服才需要获取角色信息
+  // 只有国际服和港澳台服才需要强鉴权校验与获取角色信息
   if (form.server !== 'global' && form.server !== 'tw') {
     parsedGlobalInfo.value = null
-    return
+    return false
   }
+
+  const parseResult = parseAndStandardizeCookie(form.cookie)
+  if (!parseResult.isValid) {
+    parsedGlobalInfo.value = null
+    cookieValidationState.targetCookie = ''
+    cookieValidationState.status = 'invalid'
+    cookieValidationState.message = parseResult.error
+    cookieValidationState.code = -1
+    setFormCookieExpiry(-1, null)
+    if (manual) {
+      showCustomMessage(`Cookie格式错误：${parseResult.error}`, 'error')
+    }
+    return false
+  }
+
+  const targetCookie = parseResult.standardCookie
+  const seq = ++activeValidationSeq
 
   try {
     globalInfoLoading.value = true
 
-    // 验证Cookie格式是否正确
-    const requiredFields = [
-      'game_token',
-      'game_gameid',
-      'game_openid',
-      'game_uid',
-      'game_channelid',
-      'game_user_name',
-    ]
+    // 强鉴权：必须通过游戏侧 /api/game/proxy/Game/* 接口，角色信息仅用于展示
+    const result = await validateGlobalCookie(targetCookie, { includePlayerInfo: true })
 
-    const missingFields = requiredFields.filter((field) => !form.cookie.includes(field))
-
-    if (missingFields.length > 0) {
-      console.warn('Cookie缺少必要字段，跳过角色信息获取:', missingFields)
-      parsedGlobalInfo.value = null
-      return
+    // 丢弃过期或与当前表单不再匹配的异步结果
+    const currentParsed = parseAndStandardizeCookie(form.cookie)
+    if (seq !== activeValidationSeq || currentParsed.standardCookie !== targetCookie) {
+      return false
     }
 
-    // 调用API获取角色信息
-    const result = await getGlobalUserCompleteInfo(form.cookie)
+    if (result.success) {
+      cookieValidationState.targetCookie = targetCookie
+      cookieValidationState.status = 'valid'
+      cookieValidationState.message = ''
+      cookieValidationState.code = 0
 
-    if (result.success && result.data) {
-      parsedGlobalInfo.value = result.data
-
-      // 如果用户名为空，自动填充角色名
-      if (!form.name && result.data.role_name) {
-        form.name = result.data.role_name
-      }
-
-      // 自动填充UID
-      if (result.data.role_name) {
-        form.uid = form.cookie.match(/game_uid=([^;]+)/)?.[1] || ''
-      }
-
-      console.log('成功获取国际服角色信息:', result.data)
-    } else {
-      console.warn('获取国际服角色信息失败:', result.message)
-      parsedGlobalInfo.value = null
-
-      // 🔧 改进验证逻辑：区分Cookie格式错误和API调用失败
-      if (result.message) {
-        if (result.message.includes('无法从Cookie中提取必要的游戏参数')) {
-          // 这通常表示Cookie格式有问题，可能需要转换
-          console.warn('Cookie参数提取失败，可能需要格式转换')
-          showCustomMessage(
-            'Cookie格式可能需要转换，请尝试使用"转换为标准格式"或"验证Cookie"功能',
-            'warning'
-          )
-        } else if (
-          result.message.includes('token is invalid') ||
-          result.message.includes('认证失败') ||
-          result.message.includes('401') ||
-          result.message.includes('403')
-        ) {
-          // 明确的认证失败，标记为无效
-          console.warn('检测到Cookie认证失败，设置状态为异常')
-          window.isUpdatingExpireDays = true
-          form.cookieExpireDays = -1
-          nextTick(() => {
-            window.isUpdatingExpireDays = false
-          })
-          showCustomMessage('检测到Cookie已失效，请重新设置Cookie信息', 'warning')
-        } else {
-          // 其他错误（网络问题、服务器问题等），不标记Cookie为无效
-          console.warn('API调用失败，但不确定是Cookie问题:', result.message)
-          showCustomMessage('无法验证Cookie状态，请检查网络连接或稍后重试', 'info')
+      if (result.data) {
+        parsedGlobalInfo.value = result.data
+        if (!form.name && result.data.role_name) {
+          form.name = result.data.role_name
         }
       }
+
+      const uidMatch = targetCookie.match(/(?:^|;\s*)game_uid=([^;]+)/)
+      if (uidMatch?.[1]) {
+        form.uid = uidMatch[1]
+      }
+
+      if (manual) {
+        form.cookie = targetCookie
+      }
+
+      const unchanged = Boolean(
+        props.isEdit && isCookieUnchangedInEdit(targetCookie, initialEditCookieState.value)
+      )
+      if (
+        unchanged &&
+        initialEditCookieState.value?.cookieExpireDays >= 0 &&
+        initialEditCookieState.value?.cookieActualExpireDate
+      ) {
+        // 编辑模式下未修改 Cookie 时保留原有倒计时，不刷新为 30 天
+        setFormCookieExpiry(
+          initialEditCookieState.value.cookieExpireDays,
+          initialEditCookieState.value.cookieActualExpireDate
+        )
+      } else if (!manualExpireDaysEdit.value) {
+        const effectiveDays = parseResult.expireDays > 0 ? parseResult.expireDays : 30
+        const effectiveDate =
+          parseResult.expireDays > 0
+            ? parseResult.expireDate
+            : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
+        setFormCookieExpiry(effectiveDays, effectiveDate)
+      }
+
+      if (manual) {
+        if (result.data?.role_name) {
+          showCustomMessage(
+            `Cookie验证成功！角色：${result.data.role_name}，等级：${result.data.player_level}`,
+            'success'
+          )
+        } else {
+          showCustomMessage('Cookie强鉴权验证成功', 'success')
+        }
+      }
+      return true
     }
-  } catch (error) {
-    console.error('解析国际服角色信息时出错:', error)
+
     parsedGlobalInfo.value = null
+    const nextStatus = result.authInvalid ? 'invalid' : 'transient_error'
+    cookieValidationState.targetCookie = targetCookie
+    cookieValidationState.status = nextStatus
+    cookieValidationState.message = result.message || '游戏未登录或Cookie已过期'
+    cookieValidationState.code = result.code ?? null
+
+    if (result.authInvalid || manual) {
+      setFormCookieExpiry(-1, null)
+      showCustomMessage(
+        `Cookie验证失败：${result.message || '游戏未登录或Cookie已过期'}`,
+        result.authInvalid ? 'error' : 'warning'
+      )
+    } else {
+      showCustomMessage(
+        `无法完成Cookie强鉴权校验：${result.message || '网络异常，请稍后重试'}`,
+        'warning'
+      )
+    }
+    return false
+  } catch (error) {
+    console.error('强鉴权校验国际服Cookie时出错:', error)
+    const currentParsed = parseAndStandardizeCookie(form.cookie)
+    if (seq === activeValidationSeq && currentParsed.standardCookie === targetCookie) {
+      parsedGlobalInfo.value = null
+      cookieValidationState.targetCookie = targetCookie
+      cookieValidationState.status = 'transient_error'
+      cookieValidationState.message = error.message || '网络异常'
+      cookieValidationState.code = -1
+      if (manual) {
+        setFormCookieExpiry(-1, null)
+        showCustomMessage(`Cookie验证异常：${error.message || '未知错误'}`, 'error')
+      }
+    }
+    return false
   } finally {
-    globalInfoLoading.value = false
+    if (seq === activeValidationSeq) {
+      globalInfoLoading.value = false
+    }
   }
 }
 
-// 监听Cookie变化，自动获取角色信息和检测服务器类型
+// 统一监听Cookie变化：绑定校验状态、保留未改动倒计时、防抖强鉴权与服区检测
 watch(
   () => form.cookie,
   async (newCookie) => {
-    if (form.server !== 'cn' && newCookie) {
-      // 🔧 改进：使用新的异步服务器检测逻辑
-      const detection = await detectServerFromCookie(newCookie)
-      serverDetectionResult.value = detection
+    if (isInitializingDialog) return
 
-      if (detection.detectedServer && detection.confidence > 0.8) {
-        if (detection.detectedServer !== form.server) {
-          // 检测到服务器类型不匹配，显示警告和建议
-          showServerMismatchAlert.value = true
-          console.log(
-            `检测到服务器类型不匹配: 当前选择=${form.server}, 检测结果=${detection.detectedServer} (置信度: ${detection.confidence})`
-          )
-        } else {
-          // 服务器类型匹配，隐藏警告
-          showServerMismatchAlert.value = false
-        }
-      } else {
-        // 检测置信度较低，隐藏警告
-        showServerMismatchAlert.value = false
-      }
+    clearGlobalCookieParseTimer()
 
-      // 延迟一点时间执行，避免在表单验证过程中频繁调用
-      clearTimeout(window.globalCookieParseTimer)
-      window.globalCookieParseTimer = setTimeout(() => {
-        handleGlobalCookieParse()
-      }, 1000)
-    } else {
+    if (form.server === 'cn' || !newCookie) {
       parsedGlobalInfo.value = null
       serverDetectionResult.value = null
       showServerMismatchAlert.value = false
+      resetCookieValidationState()
+      return
     }
+
+    if (props.isEdit && isCookieUnchangedInEdit(newCookie, initialEditCookieState.value)) {
+      const initialState = initialEditCookieState.value
+      const explicitlyInvalid =
+        cookieValidationState.targetCookie === initialState?.standardCookie &&
+        cookieValidationState.status === 'invalid'
+      if (!explicitlyInvalid && initialState) {
+        setFormCookieExpiry(initialState.cookieExpireDays, initialState.cookieActualExpireDate)
+      }
+      return
+    }
+
+    // 新增或修改了 Cookie 文本：重置手动编辑标志，清除旧账号展示信息
+    if (manualExpireDaysEdit.value) {
+      manualExpireDaysEdit.value = false
+    }
+    parsedGlobalInfo.value = null
+
+    const parseResult = parseAndStandardizeCookie(newCookie)
+    if (!parseResult.isValid) {
+      cookieValidationState.targetCookie = ''
+      cookieValidationState.status = 'invalid'
+      cookieValidationState.message = parseResult.error
+      cookieValidationState.code = -1
+      setFormCookieExpiry(-1, null)
+      serverDetectionResult.value = null
+      showServerMismatchAlert.value = false
+      return
+    }
+
+    // 未通过强鉴权前不展示假 30 天
+    if (cookieValidationState.targetCookie !== parseResult.standardCookie) {
+      cookieValidationState.targetCookie = parseResult.standardCookie
+      cookieValidationState.status = 'pending'
+      cookieValidationState.message = ''
+      cookieValidationState.code = null
+      setFormCookieExpiry(0, null)
+    }
+
+    // 异步检测服务器类型（仅做服区提示）
+    detectServerFromCookie(parseResult.standardCookie)
+      .then((detection) => {
+        if (parseAndStandardizeCookie(form.cookie).standardCookie !== parseResult.standardCookie) {
+          return
+        }
+        serverDetectionResult.value = detection
+        if (detection.detectedServer && detection.confidence > 0.8) {
+          showServerMismatchAlert.value = detection.detectedServer !== form.server
+        } else {
+          showServerMismatchAlert.value = false
+        }
+      })
+      .catch(() => {
+        serverDetectionResult.value = null
+        showServerMismatchAlert.value = false
+      })
+
+    globalCookieParseTimer = setTimeout(() => {
+      handleGlobalCookieParse()
+    }, 800)
   }
 )
 
@@ -1587,7 +1480,7 @@ watch(
   () => form.server,
   (newServer, oldServer) => {
     parsedGlobalInfo.value = null
-    clearTimeout(window.globalCookieParseTimer)
+    clearGlobalCookieParseTimer()
 
     // 如果是编辑模式且服务器类型发生变化，警告用户
     if (props.isEdit && oldServer && newServer !== oldServer) {
@@ -1634,26 +1527,24 @@ const convertCookieFormat = () => {
     const parseResult = parseAndStandardizeCookie(form.cookie)
 
     if (parseResult.isValid) {
-      // 更新为标准格式
+      // 更新为去重后的标准格式（不伪造已校验状态）
       form.cookie = parseResult.standardCookie
 
-      // 更新过期信息
-      form.cookieExpireDays = parseResult.expireDays
-      form.cookieActualExpireDate = parseResult.expireDate
-
-      // 重置验证失效标志
-      // form.cookieValidationFailed = false // 删除
-
-      showCustomMessage(
-        `转换成功！Cookie格式已标准化，有效期：${parseResult.expireDays}天`,
-        'success'
-      )
-
-      console.log('Cookie格式转换成功:', {
-        原始格式: 'Application面板格式',
-        转换后格式: '标准Cookie格式',
-        有效期天数: parseResult.expireDays,
-      })
+      if (
+        props.isEdit &&
+        isCookieUnchangedInEdit(parseResult.standardCookie, initialEditCookieState.value)
+      ) {
+        setFormCookieExpiry(
+          initialEditCookieState.value.cookieExpireDays,
+          initialEditCookieState.value.cookieActualExpireDate
+        )
+        showCustomMessage('转换成功！Cookie格式已标准化并去重', 'success')
+      } else {
+        showCustomMessage('转换成功！Cookie格式已标准化，正在进行强鉴权校验...', 'info')
+        nextTick(() => {
+          handleGlobalCookieParse()
+        })
+      }
     } else {
       showCustomMessage(`转换失败：${parseResult.error}`, 'error')
     }
@@ -1663,61 +1554,18 @@ const convertCookieFormat = () => {
   }
 }
 
-// 手动验证Cookie有效性
+// 手动验证Cookie有效性（走游戏侧强鉴权）
 const validateCookieManually = async () => {
   if (!form.cookie) {
     showCustomMessage('请先输入Cookie信息', 'warning')
     return
   }
 
+  clearGlobalCookieParseTimer()
   manualValidationLoading.value = true
 
   try {
-    console.log('开始手动验证Cookie有效性...')
-
-    // 先解析Cookie格式
-    const parseResult = parseAndStandardizeCookie(form.cookie)
-
-    if (!parseResult.isValid) {
-      showCustomMessage(`Cookie格式错误：${parseResult.error}`, 'error')
-      return
-    }
-
-    // 使用标准化的Cookie进行API验证
-    const result = await getGlobalUserCompleteInfo(parseResult.standardCookie)
-
-    if (result.success && result.data) {
-      // 验证成功
-      console.log('Cookie验证成功:', result.data)
-
-      // 更新角色信息
-      parsedGlobalInfo.value = result.data
-
-      // 使用转换后的标准Cookie
-      form.cookie = parseResult.standardCookie
-      form.cookieExpireDays = parseResult.expireDays
-      form.cookieActualExpireDate = parseResult.expireDate
-
-      // 重置验证失效标志
-      // form.cookieValidationFailed = false // 删除
-
-      // 自动填充信息
-      if (!form.name && result.data.role_name) {
-        form.name = result.data.role_name
-      }
-
-      showCustomMessage(
-        `Cookie验证成功！角色：${result.data.role_name}，等级：${result.data.player_level}`,
-        'success'
-      )
-    } else {
-      // 验证失败
-      console.warn('Cookie验证失败:', result.message)
-      showCustomMessage(`Cookie验证失败：${result.message || '无法获取角色信息'}`, 'error')
-    }
-  } catch (error) {
-    console.error('Cookie验证异常:', error)
-    showCustomMessage(`Cookie验证异常：${error.message || '未知错误'}`, 'error')
+    await handleGlobalCookieParse({ manual: true })
   } finally {
     manualValidationLoading.value = false
   }
@@ -1734,21 +1582,8 @@ const handleSubmit = async () => {
 
     let uid = ''
     let userName = form.name
-
-    if (form.server === 'cn') {
-      // 国服：从解析的参数中获取信息
-      try {
-        const params = JSON.parse(form.cookie)
-        uid = params.role_id || ''
-        userName = decodeURIComponent(params.role_name || form.name)
-      } catch (error) {
-        console.warn('解析国服参数失败:', error)
-      }
-    } else {
-      // 国际服：从Cookie中解析用户信息
-      uid = form.cookie.match(/game_uid=([^;]+)/)?.[1] || ''
-      userName = form.cookie.match(/game_user_name=([^;]+)/)?.[1] || form.name
-    }
+    let skipHistorySync = false
+    let cookieChangedOnSave = false
 
     // 构建服务器显示名称
     let serverName = serverOptions.find((s) => s.value === form.server)?.label
@@ -1760,44 +1595,67 @@ const handleSubmit = async () => {
       } | ${parsedGlobalInfo.value.region_name}`
     }
 
-    // 🔧 新的Cookie存储逻辑
     let cookieData = {
-      cookie: form.cookie, // 默认值，如果不是国际服会被覆盖
-      cookieOriginal: form.cookie, // 原始输入格式（用于显示）
+      cookie: form.cookie,
+      cookieOriginal: form.cookie,
       cookieExpireDays: Number(form.cookieExpireDays),
       cookieActualExpireDate: form.cookieActualExpireDate,
     }
 
-    // 处理国际服和港澳台服的Cookie
-    if (form.server !== 'cn' && form.cookie) {
-      const parseResult = parseAndStandardizeCookie(form.cookie)
-      if (parseResult.isValid) {
-        // ⚙️ 更新逻辑：如果用户手动修改了剩余天数(manualExpireDaysEdit)，则优先使用用户输入的值
-        // 否则仍使用解析结果中的 expireDays。
-        const finalExpireDays = form.cookieValidationFailed
-          ? -1
-          : manualExpireDaysEdit.value
-            ? Number(form.cookieExpireDays)
-            : parseResult.expireDays
+    if (form.server === 'cn') {
+      try {
+        const params = JSON.parse(form.cookie)
+        uid = params.role_id || ''
+        userName = decodeURIComponent(params.role_name || form.name)
+      } catch (error) {
+        console.warn('解析国服参数失败:', error)
+      }
+    } else {
+      // 国际服/港澳台服：使用保存决策纯函数守卫强鉴权与倒计时
+      let savePlan = resolveCookieSavePlan({
+        isEdit: props.isEdit,
+        cookieInput: form.cookie,
+        initialState: initialEditCookieState.value,
+        validationState: cookieValidationState,
+        manualExpireDaysEdit: manualExpireDaysEdit.value,
+        manualExpireDays: form.cookieExpireDays,
+        manualActualExpireDate: form.cookieActualExpireDate,
+      })
 
-        cookieData = {
-          cookie: parseResult.standardCookie, // 存储标准Cookie（供API使用）
-          cookieOriginal: parseResult.originalCookie, // 存储原始Cookie（供显示使用）
-          cookieExpireDays: finalExpireDays,
-          cookieActualExpireDate: form.cookieValidationFailed
-            ? form.cookieActualExpireDate
-            : manualExpireDaysEdit.value
-              ? form.cookieActualExpireDate
-              : parseResult.expireDate,
-        }
-        console.log('保存Cookie状态:', {
-          原始解析结果: parseResult.expireDays,
-          当前表单状态: form.cookieExpireDays,
-          Cookie验证失效标志: form.cookieValidationFailed,
-          最终保存状态: cookieData.cookieExpireDays,
-          是否保持异常状态: form.cookieValidationFailed,
+      if (savePlan.needsValidation) {
+        clearGlobalCookieParseTimer()
+        await handleGlobalCookieParse()
+        savePlan = resolveCookieSavePlan({
+          isEdit: props.isEdit,
+          cookieInput: form.cookie,
+          initialState: initialEditCookieState.value,
+          validationState: cookieValidationState,
+          manualExpireDaysEdit: manualExpireDaysEdit.value,
+          manualExpireDays: form.cookieExpireDays,
+          manualActualExpireDate: form.cookieActualExpireDate,
         })
       }
+
+      if (!savePlan.allowed) {
+        setFormCookieExpiry(-1, null)
+        showCustomMessage(
+          savePlan.reason || 'Cookie未通过游戏强鉴权，无法保存',
+          'error'
+        )
+        return
+      }
+
+      cookieData = {
+        cookie: savePlan.cookie,
+        cookieOriginal: savePlan.cookieOriginal,
+        cookieExpireDays: savePlan.cookieExpireDays,
+        cookieActualExpireDate: savePlan.cookieActualExpireDate,
+      }
+      skipHistorySync = Boolean(savePlan.skipHistorySync)
+      cookieChangedOnSave = !savePlan.unchanged
+
+      uid = savePlan.cookie.match(/(?:^|;\s*)game_uid=([^;]+)/)?.[1] || ''
+      userName = savePlan.cookie.match(/(?:^|;\s*)game_user_name=([^;]+)/)?.[1] || form.name
     }
 
     const userData = {
@@ -1810,15 +1668,14 @@ const handleSubmit = async () => {
       loginPassword: '',
       loginCredentialVault: form.loginCredentialVault || null,
       blaEnabled: form.blaEnabled || false,
-      ...cookieData, // 应用Cookie数据
+      ...cookieData,
     }
 
     // 如果是国服，额外保存原始游戏URL，并设置Cookie过期天数为0（表示不适用）
     if (form.server === 'cn') {
       userData.gameUrl = form.gameUrl
-      userData.cookieExpireDays = 0 // 国服不适用Cookie过期天数
+      userData.cookieExpireDays = 0
     } else if ((form.server === 'global' || form.server === 'tw') && parsedGlobalInfo.value) {
-      // 国际服和港澳台服：保存角色详细信息
       userData.playerInfo = {
         player_level: parsedGlobalInfo.value.player_level,
         own_nikke_cnt: parsedGlobalInfo.value.own_nikke_cnt,
@@ -1827,7 +1684,6 @@ const handleSubmit = async () => {
         region_id: parsedGlobalInfo.value.region_id,
         area_id: parsedGlobalInfo.value.area_id,
         role_name: parsedGlobalInfo.value.role_name,
-        // 可以保存更多信息
         avatar_frame: parsedGlobalInfo.value.avatar_frame,
         costume: parsedGlobalInfo.value.costume,
         guild_name: parsedGlobalInfo.value.guild_name,
@@ -1836,39 +1692,30 @@ const handleSubmit = async () => {
         tower_floor: parsedGlobalInfo.value.tower_floor,
         icon: parsedGlobalInfo.value.icon,
       }
-    }
-
-    if (form.server !== 'cn') {
-      // Cookie现在通过新的自动续期系统管理，无需手动设置浏览器Cookie
+    } else if (props.isEdit && cookieChangedOnSave) {
+      userData.playerInfo = null
     }
 
     let savedUser
     if (props.isEdit && props.userId) {
-      // 编辑模式：保留原有用户的 id 和创建时间
       const existingUser = userStore.getUserById(props.userId)
       if (existingUser) {
         userData.id = existingUser.id
         userData.createTime = existingUser.createTime
       }
-      await userStore.updateUser(props.userId, userData)
-      // 更新成功后清理临时数据
+      await userStore.updateUser(props.userId, userData, { cookieVerified: true })
       editFormData.value = null
       savedUser = userStore.getUserById(props.userId)
     } else {
-      // 添加模式：创建新用户
       userData.createTime = new Date().toLocaleString()
       savedUser = await userStore.addUser(userData)
     }
 
     showCustomMessage(props.isEdit ? '更新成功' : '添加成功', 'success')
 
-    // 如果是国际服或港澳台服用户，尝试同步历史记录
-    // 🔧 修复：只有当Cookie验证通过时才进行自动同步
-    if (savedUser && savedUser.server !== 'cn' && !form.cookieValidationFailed) {
-      // 使用setTimeout确保对话框关闭后再同步，避免UI阻塞
+    if (savedUser && savedUser.server !== 'cn' && !skipHistorySync && savedUser.cookieExpireDays >= 0) {
       setTimeout(() => {
         try {
-          // 使用普通同步方法，只同步第一页
           exchangeStore
             .syncUserHistory(savedUser, { page: 1, user: savedUser })
             .then((result) => {
@@ -1883,8 +1730,8 @@ const handleSubmit = async () => {
           console.warn('同步历史记录出错:', error)
         }
       }, 500)
-    } else if (savedUser && savedUser.server !== 'cn' && form.cookieValidationFailed) {
-      console.log('检测到Cookie已失效，跳过自动同步历史记录功能')
+    } else if (savedUser && savedUser.server !== 'cn') {
+      console.log('Cookie未通过校验或处于失效状态，跳过自动同步历史记录功能')
     }
 
     handleClose()
